@@ -68,6 +68,7 @@ private:
     bool openTrack(int index);
     void nextTrack();
     void prevTrack();
+    void stepTrack(int direction);
 };
 
 #endif

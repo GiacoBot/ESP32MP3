@@ -5,12 +5,21 @@
 #include <SD.h>
 #include "AudioTools.h"
 #include "AudioTools/AudioCodecs/CodecMP3Helix.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+
+// Owns the MP3 file and decoder.
+// Thread model: openFile()/closeFile() are called from loop(), while
+// readAudioData() is called from the Bluetooth task. A mutex guarantees that
+// the file/decoder are never swapped while a read is in progress.
 
 class AudioProcessor {
 private:
     File current_file;
     MP3DecoderHelix mp3;
     EncodedAudioStream decoder;
+    SemaphoreHandle_t mutex;
+    bool decoder_ready;         // decoder.begin() succeeded, not yet ended
 
     // Duration/position tracking
     size_t file_size;           // Total file size in bytes
@@ -24,6 +33,8 @@ public:
     bool openFile(const String& filepath);
     void closeFile();
 
+    // Called from the Bluetooth task. Never blocks: if a track is being
+    // (re)opened it returns silence. Returns 0 only at end of track.
     int32_t readAudioData(uint8_t* buffer, int32_t len);
 
     // Duration and position accessors

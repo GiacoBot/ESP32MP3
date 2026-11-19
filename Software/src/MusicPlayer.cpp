@@ -114,18 +114,35 @@ bool MusicPlayer::executeCommand(PlayerCommand cmd, int parameter) {
     return false;
 }
 
+// Opens the next/previous playable track, skipping files that fail to open
+// (corrupt or removed). Stops playback if no track at all can be opened,
+// instead of retrying the same broken file forever.
+void MusicPlayer::stepTrack(int direction) {
+    const int count = playlist_manager.getTrackCount();
+    if (count == 0) return;
+
+    // Bounded number of attempts: if something systematic is wrong (e.g. SD
+    // removed) we must not freeze the UI trying every file of the playlist.
+    static const int MAX_SKIP_ATTEMPTS = 5;
+    const int attempts = count < MAX_SKIP_ATTEMPTS ? count : MAX_SKIP_ATTEMPTS;
+
+    int index = current_track_index < 0 ? (direction > 0 ? -1 : 0) : current_track_index;
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        index = ((index + direction) % count + count) % count;
+        if (openTrack(index)) return;
+    }
+
+    logMessage("No playable tracks");
+    current_state = PlayerState::STOPPED;
+    notifyStateChange();
+}
+
 void MusicPlayer::nextTrack() {
-    if (playlist_manager.getTrackCount() == 0) return;
-    
-    int next_index = (current_track_index + 1) % playlist_manager.getTrackCount();
-    openTrack(next_index);
+    stepTrack(+1);
 }
 
 void MusicPlayer::prevTrack() {
-    if (playlist_manager.getTrackCount() == 0) return;
-    
-    int prev_index = (current_track_index - 1 + playlist_manager.getTrackCount()) % playlist_manager.getTrackCount();
-    openTrack(prev_index);
+    stepTrack(-1);
 }
 
 void MusicPlayer::extractMetadata(const String& filepath) {
@@ -230,8 +247,8 @@ void MusicPlayer::notifyConnectionStateChanged(bool connected) {
     if (connected) {
         logMessage("Bluetooth connected");
         if (playlist_manager.getTrackCount() > 0 && current_track_index == -1) {
-            openTrack(0);
-        }else{
+            if (!openTrack(0)) nextTrack(); // first file broken: find a good one
+        } else if (current_track_index >= 0) {
             current_state = PlayerState::PLAYING;
             notifyStateChange();
         }

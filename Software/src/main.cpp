@@ -27,6 +27,22 @@ int bt_menu_offset = 0;
 int playlist_menu_selected = 0;
 int playlist_menu_offset = 0;
 
+// Periodically print free heap and the minimum free stack ever seen
+// ("high-water mark", in bytes) of the main loop and the Bluetooth task.
+// Useful to prove there is enough headroom on every task.
+static void logTaskHealth() {
+    static uint32_t last_log_ms = 0;
+    const uint32_t now = millis();
+    if (now - last_log_ms < 10000) return;
+    last_log_ms = now;
+
+    TaskHandle_t bt_task = xTaskGetHandle("BtAppT");
+    Serial.printf("[health] heap free: %u (min %u) | stack free: loop %u, BtAppT %u\n",
+                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
+                  (unsigned)uxTaskGetStackHighWaterMark(nullptr),
+                  bt_task ? (unsigned)uxTaskGetStackHighWaterMark(bt_task) : 0u);
+}
+
 void setup() {
     Serial.begin(SERIAL_BAUD_RATE);
     while (!Serial) {}
@@ -112,7 +128,10 @@ void loop() {
             } else {
                 // --- DISCONNECTED STATE ---
                 // In this state, we are browsing the list of discovered devices
-                int device_count = bluetooth_manager.getDiscoveredDevices().size();
+                int device_count = (int)bluetooth_manager.getDiscoveredDeviceCount();
+                if (device_count > 0 && bt_menu_selected >= device_count) {
+                    bt_menu_selected = device_count - 1; // list was cleared/shrunk
+                }
                 switch (event) {
                     case InputEvent::INPUT_EVENT_UP:
                     case InputEvent::INPUT_EVENT_UP_LONG_PRESS:
@@ -134,13 +153,15 @@ void loop() {
                     case InputEvent::INPUT_EVENT_LEFT:
                         current_screen = AppScreen::SCREEN_VOLUME_CONTROL;
                         break;
-                    case InputEvent::INPUT_EVENT_ENTER:
-                        if (device_count > 0 && bt_menu_selected < device_count) {
-                            const auto& devices = bluetooth_manager.getDiscoveredDevices();
+                    case InputEvent::INPUT_EVENT_ENTER: {
+                        // Take a snapshot: the BT task may modify the list meanwhile
+                        const auto devices = bluetooth_manager.getDiscoveredDevices();
+                        if (bt_menu_selected >= 0 && bt_menu_selected < (int)devices.size()) {
                             bluetooth_manager.connect(devices[bt_menu_selected]);
                             // Screen will change to "Connecting..." automatically on next display update
                         }
                         break;
+                    }
                     default: break;
                 }
             }
@@ -255,6 +276,8 @@ void loop() {
         bluetooth_manager.consumeVolumeChangeEvent();
         // Display will automatically update with new volume on next update()
     }
+
+    logTaskHealth();
 
     display_manager.update(current_screen);
     delay(100);

@@ -2,6 +2,8 @@
 
 AudioProcessor::AudioProcessor() :
     decoder(&current_file, &mp3),
+    mutex(xSemaphoreCreateMutex()),
+    decoder_ready(false),
     file_size(0),
     bytes_read(0),
     bitrate_kbps(0),
@@ -9,12 +11,20 @@ AudioProcessor::AudioProcessor() :
 }
 
 bool AudioProcessor::openFile(const String& filepath) {
+    if (!mutex || xSemaphoreTake(mutex, portMAX_DELAY) != pdTRUE) return false;
+
+    // NOTE: do NOT call decoder.end() here. end() frees the Helix decoder
+    // (~24KB) and begin() would allocate it again: with the heap fragmented
+    // by the Bluetooth stack that allocation can fail on a track change.
+    // begin() alone resets the decoder and reuses its buffers.
+    decoder_ready = false;
     if (current_file) {
         current_file.close();
     }
 
     current_file = SD.open(filepath);
     if (!current_file) {
+        xSemaphoreGive(mutex);
         Serial.println("Failed to open file: " + filepath);
         return false;
     }
@@ -25,26 +35,47 @@ bool AudioProcessor::openFile(const String& filepath) {
     bitrate_kbps = 0;
     duration_valid = false;
 
-    decoder.transformationReader().resizeResultQueue(1024 * 8);
+    static bool queue_sized = false;
+    if (!queue_sized) { // allocate the 8KB result queue only once
+        decoder.transformationReader().resizeResultQueue(1024 * 8);
+        queue_sized = true;
+    }
     if (!decoder.begin()) {
-        Serial.println("Decoder begin() failed");
         current_file.close();
+        xSemaphoreGive(mutex);
+        Serial.printf("Decoder begin() failed (free heap %u, largest block %u)\n",
+                      (unsigned)ESP.getFreeHeap(),
+                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
         return false;
     }
+    decoder_ready = true;
+    xSemaphoreGive(mutex);
 
     Serial.printf("Opened file: %s (%u bytes)\n", filepath.c_str(), file_size);
     return true;
 }
 
 void AudioProcessor::closeFile() {
+    if (!mutex || xSemaphoreTake(mutex, portMAX_DELAY) != pdTRUE) return;
     if (current_file) {
         current_file.close();
     }
-    decoder.end();
+    if (decoder_ready) {
+        decoder.end();
+        decoder_ready = false;
+    }
+    xSemaphoreGive(mutex);
 }
 
 int32_t AudioProcessor::readAudioData(uint8_t* buffer, int32_t len) {
-    if (!current_file || !current_file.available()) {
+    // Non-blocking: if loop() is swapping tracks, output silence this time
+    if (!mutex || xSemaphoreTake(mutex, 0) != pdTRUE) {
+        memset(buffer, 0, len);
+        return len;
+    }
+
+    if (!decoder_ready || !current_file || !current_file.available()) {
+        xSemaphoreGive(mutex);
         return 0; // Signal end of track
     }
 
@@ -76,9 +107,12 @@ int32_t AudioProcessor::readAudioData(uint8_t* buffer, int32_t len) {
     }
 
     // If we didn't get the full buffer, fill the rest with silence
+    if (decoded_bytes < 0) decoded_bytes = 0;
     if (decoded_bytes < len) {
         memset(buffer + decoded_bytes, 0, len - decoded_bytes);
     }
+
+    xSemaphoreGive(mutex);
 
     return len; // Always return the requested length for A2DP
 }
