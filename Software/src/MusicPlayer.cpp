@@ -136,9 +136,11 @@ void MusicPlayer::extractMetadata(const String& filepath) {
         return;
     }
 
-    // Read first 4KB for ID3 tags (ID3v2 is at beginning of file)
-    const size_t BUFFER_SIZE = 4096;
-    uint8_t buffer[BUFFER_SIZE];
+    // Read first 4KB for ID3 tags (ID3v2 is at beginning of file).
+    // Static: a 4KB buffer must never live on a task stack.
+    // Only called from loop() context, so a single shared buffer is safe.
+    static const size_t BUFFER_SIZE = 4096;
+    static uint8_t buffer[BUFFER_SIZE];
     size_t bytes_read = file.read(buffer, BUFFER_SIZE);
     file.close();
 

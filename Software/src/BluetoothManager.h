@@ -3,6 +3,9 @@
 
 #include <Arduino.h>
 #include <vector>
+#include <atomic>
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "esp_gap_bt_api.h" // For GAP events and types
 #include "BluetoothA2DPSource.h"
 
@@ -14,9 +17,29 @@ struct BluetoothDevice {
     esp_bd_addr_t address;
 };
 
+// Events posted from Bluetooth stack callbacks (BT task context) and
+// processed later in loop() context. BT callbacks run on a small task stack
+// (BtAppT, ~3KB) and must never do heavy work such as SD access or decoding
+// setup: they only enqueue one of these events.
+enum class BtEventType : uint8_t {
+    CONNECTED,
+    DISCONNECTED,
+    TRACK_FINISHED,
+    AVRC_COMMAND
+};
+
+struct BtEvent {
+    BtEventType type;
+    uint8_t key; // AVRC passthrough key (only for AVRC_COMMAND)
+};
+
 class BluetoothManager {
 public:
     BluetoothManager();
+
+    // Must be called regularly from loop(): executes the work requested by
+    // the Bluetooth callbacks in a safe (large stack) context.
+    void processEvents();
     
     void setMusicPlayer(MusicPlayer* player);
     bool initialize(const String& local_name = "ESP32_MP3_Player");
@@ -62,14 +85,18 @@ public:
     static void discovery_mode_callback(esp_bt_gap_discovery_state_t state);
 
 private:
+    static void postEvent(BtEventType type, uint8_t key = 0);
+
     BluetoothA2DPSource a2dp_source;
+    QueueHandle_t event_queue;
+    std::atomic<bool> track_end_pending; // avoid flooding TRACK_FINISHED events
     MusicPlayer* music_player;
-    bool connected;
-    bool discovering;
-    bool connecting;
+    volatile bool connected;
+    volatile bool discovering;
+    volatile bool connecting;
     BluetoothDevice connected_device;
     BluetoothDevice connecting_device; // Temporarily store device info during connection attempt
-    bool _connection_event_pending;
+    volatile bool _connection_event_pending;
 
     // --- Volume State ---
     uint8_t _cached_volume;

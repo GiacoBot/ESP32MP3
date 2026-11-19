@@ -8,7 +8,14 @@ BluetoothManager* BluetoothManager::instance = nullptr;
 // External references
 extern AudioProcessor audio_processor;
 
+// Size of the BT -> loop() event queue
+static const UBaseType_t BT_EVENT_QUEUE_LEN = 16;
+// Stack size for the library's BtAppT task (default is only 3072 bytes)
+static const int BT_APP_TASK_STACK_SIZE = 8192;
+
 BluetoothManager::BluetoothManager() :
+    event_queue(nullptr),
+    track_end_pending(false),
     music_player(nullptr),
     connected(false),
     discovering(false),
@@ -19,8 +26,9 @@ BluetoothManager::BluetoothManager() :
     _volume_change_pending(false),
     pcm_bytes_sent(0) {
     instance = this; // For static callbacks
-    memset(&connected_device, 0, sizeof(BluetoothDevice));
-    memset(&connecting_device, 0, sizeof(BluetoothDevice));
+    // NOTE: BluetoothDevice contains a String: never memset() it.
+    memset(connected_device.address, 0, ESP_BD_ADDR_LEN);
+    memset(connecting_device.address, 0, ESP_BD_ADDR_LEN);
 }
 
 void BluetoothManager::setMusicPlayer(MusicPlayer* player) {
@@ -34,6 +42,15 @@ bool BluetoothManager::initialize(const String& local_name) {
     }
     
     Serial.println("Initializing Bluetooth...");
+    if (!event_queue) {
+        event_queue = xQueueCreate(BT_EVENT_QUEUE_LEN, sizeof(BtEvent));
+        if (!event_queue) {
+            Serial.println("Error: cannot create Bluetooth event queue");
+            return false;
+        }
+    }
+    // Extra safety margin for the library's callback task
+    a2dp_source.set_event_stack_size(BT_APP_TASK_STACK_SIZE);
     a2dp_source.set_local_name(local_name.c_str());
     a2dp_source.set_data_callback(audioDataCallback);
     a2dp_source.set_on_connection_state_changed(connectionStateCallback);
@@ -214,9 +231,7 @@ void BluetoothManager::connectionStateCallback(esp_a2d_connection_state_t state,
             Serial.println("DISCONNECTED");
             instance->connected = false;
             instance->connecting = false;
-            memset(&instance->connected_device, 0, sizeof(BluetoothDevice));
-            if (instance->music_player) instance->music_player->notifyConnectionStateChanged(false);
-            instance->startDiscovery();
+            postEvent(BtEventType::DISCONNECTED);
             break;
         case ESP_A2D_CONNECTION_STATE_CONNECTING:
             Serial.println("CONNECTING");
@@ -225,13 +240,9 @@ void BluetoothManager::connectionStateCallback(esp_a2d_connection_state_t state,
             break;
         case ESP_A2D_CONNECTION_STATE_CONNECTED:
             Serial.println("CONNECTED");
-            instance->connected = true;
             instance->connecting = false;
-            instance->connected_device = instance->connecting_device;
-            Serial.printf("Stored connected device: %s\n", instance->connected_device.name.c_str());
-            instance->setVolume(instance->_cached_volume); // Set initial volume to 50%
-            if (instance->music_player) instance->music_player->notifyConnectionStateChanged(true);
-            instance->_connection_event_pending = true; // Signal the event
+            instance->connected = true;
+            postEvent(BtEventType::CONNECTED);
             break;
         case ESP_A2D_CONNECTION_STATE_DISCONNECTING:
             Serial.println("DISCONNECTING");
@@ -263,7 +274,10 @@ int32_t BluetoothManager::audioDataCallback(uint8_t* data, int32_t len) {
     int32_t result = audio_processor.readAudioData(data, len);
 
     if (result == 0) {
-        if (instance->music_player) instance->music_player->notifyTrackFinished();
+        // End of track: ask loop() to open the next one (only once)
+        if (!instance->track_end_pending.exchange(true)) {
+            postEvent(BtEventType::TRACK_FINISHED);
+        }
         memset(data, 0, len);
         return len;
     }
@@ -275,17 +289,63 @@ int32_t BluetoothManager::audioDataCallback(uint8_t* data, int32_t len) {
 }
 
 void BluetoothManager::avrcCommandCallback(uint8_t key, bool isReleased) {
-    if (!instance || !instance->music_player || !isReleased || instance->music_player->isBusy()) return;
-    
-    Serial.print("AVRC Command: ");
-    switch (key) {
-        case ESP_AVRC_PT_CMD_PLAY:     Serial.println("PLAY"); instance->music_player->executeCommand(PlayerCommand::PLAY); break;
-        case ESP_AVRC_PT_CMD_PAUSE:    Serial.println("PAUSE"); instance->music_player->executeCommand(PlayerCommand::PAUSE); break;
-        case ESP_AVRC_PT_CMD_STOP:     Serial.println("STOP"); instance->music_player->executeCommand(PlayerCommand::STOP); break;
-        case ESP_AVRC_PT_CMD_FORWARD:  Serial.println("NEXT"); instance->music_player->executeCommand(PlayerCommand::NEXT_TRACK); break;
-        case ESP_AVRC_PT_CMD_BACKWARD: Serial.println("PREVIOUS"); instance->music_player->executeCommand(PlayerCommand::PREV_TRACK); break;
-        case ESP_AVRC_PT_CMD_VOL_UP:   Serial.println("VOLUME UP"); instance->music_player->executeCommand(PlayerCommand::VOLUME_UP); break;
-        case ESP_AVRC_PT_CMD_VOL_DOWN: Serial.println("VOLUME DOWN"); instance->music_player->executeCommand(PlayerCommand::VOLUME_DOWN); break;
-        default: Serial.printf("Unknown: 0x%02X\n", key); break;
+    if (!instance || !isReleased) return;
+    postEvent(BtEventType::AVRC_COMMAND, key);
+}
+
+// --- Deferred event processing (runs in loop() context) ---
+
+void BluetoothManager::postEvent(BtEventType type, uint8_t key) {
+    if (!instance || !instance->event_queue) return;
+    BtEvent ev{type, key};
+    // Never block inside a Bluetooth callback
+    if (xQueueSend(instance->event_queue, &ev, 0) != pdTRUE) {
+        // Queue full: drop the event (logged with ESP_LOG to stay lightweight)
+        ESP_LOGW("BTM", "BT event queue full, event %d dropped", (int)type);
+    }
+}
+
+void BluetoothManager::processEvents() {
+    if (!event_queue) return;
+    BtEvent ev;
+    while (xQueueReceive(event_queue, &ev, 0) == pdTRUE) {
+        switch (ev.type) {
+            case BtEventType::CONNECTED:
+                connected_device = connecting_device;
+                Serial.printf("Stored connected device: %s\n", connected_device.name.c_str());
+                setVolume(_cached_volume); // Restore last used volume
+                track_end_pending = false;
+                if (music_player) music_player->notifyConnectionStateChanged(true);
+                _connection_event_pending = true; // Signal the UI
+                break;
+
+            case BtEventType::DISCONNECTED:
+                connected_device = BluetoothDevice();
+                memset(connected_device.address, 0, ESP_BD_ADDR_LEN);
+                if (music_player) music_player->notifyConnectionStateChanged(false);
+                startDiscovery();
+                break;
+
+            case BtEventType::TRACK_FINISHED:
+                if (music_player) music_player->notifyTrackFinished();
+                track_end_pending = false;
+                break;
+
+            case BtEventType::AVRC_COMMAND: {
+                if (!music_player) break;
+                Serial.print("AVRC Command: ");
+                switch (ev.key) {
+                    case ESP_AVRC_PT_CMD_PLAY:     Serial.println("PLAY");        music_player->executeCommand(PlayerCommand::PLAY); break;
+                    case ESP_AVRC_PT_CMD_PAUSE:    Serial.println("PAUSE");       music_player->executeCommand(PlayerCommand::PAUSE); break;
+                    case ESP_AVRC_PT_CMD_STOP:     Serial.println("STOP");        music_player->executeCommand(PlayerCommand::STOP); break;
+                    case ESP_AVRC_PT_CMD_FORWARD:  Serial.println("NEXT");        music_player->executeCommand(PlayerCommand::NEXT_TRACK); break;
+                    case ESP_AVRC_PT_CMD_BACKWARD: Serial.println("PREVIOUS");    music_player->executeCommand(PlayerCommand::PREV_TRACK); break;
+                    case ESP_AVRC_PT_CMD_VOL_UP:   Serial.println("VOLUME UP");   music_player->executeCommand(PlayerCommand::VOLUME_UP); break;
+                    case ESP_AVRC_PT_CMD_VOL_DOWN: Serial.println("VOLUME DOWN"); music_player->executeCommand(PlayerCommand::VOLUME_DOWN); break;
+                    default: Serial.printf("Unknown: 0x%02X\n", ev.key); break;
+                }
+                break;
+            }
+        }
     }
 }

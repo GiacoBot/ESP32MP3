@@ -66,6 +66,9 @@ void setup() {
 }
 
 void loop() {
+    // Execute work requested by Bluetooth callbacks (connect, track end, AVRC)
+    bluetooth_manager.processEvents();
+
     InputEvent event = input_manager.handleInputs();
 
     // --- State Machine Logic ---
