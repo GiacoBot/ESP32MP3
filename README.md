@@ -98,6 +98,9 @@ The project is designed to be compiled with PlatformIO in Visual Studio Code.
 
 1.  **Change Board settings**: Modify the `src/settings.h` file to match your hardware configuration if necessary (e.g., pin assignments).
 2.  **Compile and Upload**: Use the PlatformIO commands (down arrow on the status bar) to build and upload the firmware to the board.
+    *   **First installation** (or recovery of a board that no longer starts): upload the `recovery` environment with `pio run -e recovery -t upload` and, when asked, hold **ENTER** until it is detected.
+    *   **From then on** the normal upload goes through the running firmware, with no button to press. If a new firmware does not run properly for 15 seconds, the next restart brings back the previous one.
+    *   `Software/tools/device.py` can also send commands to the player over USB (`cmd help`) and read its log.
 
 ## **📸 Gallery**
 

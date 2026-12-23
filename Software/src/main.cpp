@@ -11,6 +11,8 @@
 #include "DisplayManager.h"
 #include "AppState.h"
 #include "InputEvents.h"
+#include "Maintenance.h"
+#include "SerialConsole.h"
 
 // --- Global Objects ---
 MusicPlayer music_player;
@@ -27,27 +29,14 @@ int bt_menu_offset = 0;
 int playlist_menu_selected = 0;
 int playlist_menu_offset = 0;
 
-// Periodically print free heap and the minimum free stack ever seen
-// ("high-water mark", in bytes) of the main loop and the Bluetooth task.
-// Useful to prove there is enough headroom on every task.
-static void logTaskHealth() {
-    static uint32_t last_log_ms = 0;
-    const uint32_t now = millis();
-    if (now - last_log_ms < 10000) return;
-    last_log_ms = now;
-
-    TaskHandle_t bt_task = xTaskGetHandle("BtAppT");
-    Serial.printf("[health] heap free: %u (min %u) | stack free: loop %u, BtAppT %u\n",
-                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
-                  (unsigned)uxTaskGetStackHighWaterMark(nullptr),
-                  bt_task ? (unsigned)uxTaskGetStackHighWaterMark(bt_task) : 0u);
-}
-
 void setup() {
     Serial.begin(SERIAL_BAUD_RATE);
     while (!Serial) {}
-    
-    Serial.println("ESP32 Bluetooth MP3 Player Starting...");
+
+    // Must stay first: keeps the board updatable even if something below breaks
+    if (Maintenance::requestedAtBoot()) Maintenance::run();
+
+    Serial.printf("ESP32 Bluetooth MP3 Player Starting... (firmware %s)\n", Maintenance::firmwareId());
     
     SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI);
     SPI.setFrequency(10e6);
@@ -82,6 +71,9 @@ void setup() {
 }
 
 void loop() {
+    Maintenance::confirmWhenHealthy();
+    SerialConsole::poll();
+
     // Execute work requested by Bluetooth callbacks (connect, track end, AVRC)
     bluetooth_manager.processEvents();
 
@@ -276,8 +268,6 @@ void loop() {
         bluetooth_manager.consumeVolumeChangeEvent();
         // Display will automatically update with new volume on next update()
     }
-
-    logTaskHealth();
 
     display_manager.update(current_screen);
     delay(100);
