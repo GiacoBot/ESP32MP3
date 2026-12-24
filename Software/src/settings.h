@@ -20,6 +20,17 @@
 #define SHOW_SPLASH_SCREEN true // Set to false to disable splash screen
 #define SPLASH_SCREEN_DURATION 1500 // Milliseconds to display splash screen
 
+// --- Audio ---
+#define AUDIO_BUFFER_FRAMES 131072        // 3 seconds, 512 KB of PSRAM. Must be a power of two
+#define AUDIO_BUFFER_FRAMES_NO_PSRAM 8192 // 0.2 seconds, on boards without PSRAM
+#define AUDIO_PREBUFFER_MS 150            // Music needed in the buffer before starting to play
+#define AUDIO_INPUT_BUFFER_SIZE 8192      // Bytes read from the SD card at a time
+#define AUDIO_TASK_STACK 8192
+#define AUDIO_TASK_PRIORITY 5             // Above loop(), below the Bluetooth stack
+
+// --- Display ---
+#define DISPLAY_REFRESH_MS 50
+
 // --- Menu Settings ---
 #define MENU_SCROLL_DELAY 500 // Milliseconds to wait before starting to scroll long text
 #define MENU_SCROLL_SPEED 75 // Milliseconds per pixel shift for scrolling text
@@ -74,6 +85,7 @@ const unsigned char splash_screen_logo[] PROGMEM = {
 
 // --- SD Card ---
 #define SD_CS_PIN 22
+#define SD_FREQUENCIES 20000000, 16000000, 10000000, 4000000 // Tried in this order
 
 // --- OLED Display ---
 #define OLED_DC    27

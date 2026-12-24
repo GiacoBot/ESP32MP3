@@ -6,7 +6,6 @@ DisplayManager::DisplayManager() :
     music_player(nullptr),
     bluetooth_manager(nullptr),
     playlist_manager(nullptr),
-    audio_processor(nullptr),
     is_initialized(false),
     bt_menu_selected_index(0),
     bt_menu_scroll_offset(0),
@@ -58,10 +57,6 @@ void DisplayManager::setBluetoothManager(BluetoothManager* btManager) {
 
 void DisplayManager::setPlaylistManager(PlaylistManager* plManager) {
     playlist_manager = plManager;
-}
-
-void DisplayManager::setAudioProcessor(AudioProcessor* processor) {
-    audio_processor = processor;
 }
 
 // --- Setters for UI State ---
@@ -130,19 +125,19 @@ void DisplayManager::update(AppScreen current_screen) {
 void DisplayManager::drawBluetoothMenu() {
     if (!bluetooth_manager) return;
 
-    u8g2.drawStr(0, 12, "Bluetooth Devices");
+    u8g2.drawUTF8(0, 12, "Bluetooth Devices");
 
     // --- Mode 1: A device is being connected to ---
     if (bluetooth_manager->isConnecting()) {
         String line1 = "Connecting to:";
-        String line2 = bluetooth_manager->getConnectingDeviceName();
+        String line2 = bluetooth_manager->getPeerName();
 
         // Center and draw text
-        u8g2_uint_t w1 = u8g2.getStrWidth(line1.c_str());
-        u8g2.drawStr((SCREEN_WIDTH - w1) / 2, 30, line1.c_str());
+        u8g2_uint_t w1 = u8g2.getUTF8Width(line1.c_str());
+        u8g2.drawUTF8((SCREEN_WIDTH - w1) / 2, 30, line1.c_str());
         
-        u8g2_uint_t w2 = u8g2.getStrWidth(line2.c_str());
-        u8g2.drawStr((SCREEN_WIDTH - w2) / 2, 42, line2.c_str());
+        u8g2_uint_t w2 = u8g2.getUTF8Width(line2.c_str());
+        u8g2.drawUTF8((SCREEN_WIDTH - w2) / 2, 42, line2.c_str());
 
         // Draw the Cancel button
         u8g2.drawButtonUTF8(SCREEN_WIDTH / 2, SCREEN_HEIGHT - 6, U8G2_BTN_INV | U8G2_BTN_HCENTER | U8G2_BTN_BW1, 0, 5, 2, "Cancel");
@@ -150,14 +145,14 @@ void DisplayManager::drawBluetoothMenu() {
     // --- Mode 2: A device is currently connected ---
     else if (bluetooth_manager->isConnected()) {
         String line1 = "Connected to:";
-        String line2 = bluetooth_manager->getConnectedDeviceName();
+        String line2 = bluetooth_manager->getPeerName();
         
         // Center and draw text
-        u8g2_uint_t w1 = u8g2.getStrWidth(line1.c_str());
-        u8g2.drawStr((SCREEN_WIDTH - w1) / 2, 30, line1.c_str());
+        u8g2_uint_t w1 = u8g2.getUTF8Width(line1.c_str());
+        u8g2.drawUTF8((SCREEN_WIDTH - w1) / 2, 30, line1.c_str());
         
-        u8g2_uint_t w2 = u8g2.getStrWidth(line2.c_str());
-        u8g2.drawStr((SCREEN_WIDTH - w2) / 2, 42, line2.c_str());
+        u8g2_uint_t w2 = u8g2.getUTF8Width(line2.c_str());
+        u8g2.drawUTF8((SCREEN_WIDTH - w2) / 2, 42, line2.c_str());
 
         // Draw the disconnect button using the u8g2 button function
         u8g2.drawButtonUTF8(SCREEN_WIDTH / 2, SCREEN_HEIGHT - 6, U8G2_BTN_INV | U8G2_BTN_HCENTER | U8G2_BTN_BW1, 0, 5, 2, "Disconnect");
@@ -167,9 +162,9 @@ void DisplayManager::drawBluetoothMenu() {
         
         const auto& devices = bluetooth_manager->getDiscoveredDevices();
         if (bluetooth_manager->isDiscovering() && devices.empty()) {
-            u8g2.drawStr(0, 32, "Scanning...");
+            u8g2.drawUTF8(0, 32, "Scanning...");
         } else if (devices.empty()) {
-            u8g2.drawStr(0, 32, "No devices found.");
+            u8g2.drawUTF8(0, 32, "No devices found.");
         } else {
             const int max_items_on_screen = 4;
             const int list_size = devices.size();
@@ -207,7 +202,7 @@ void DisplayManager::drawBluetoothMenu() {
                 
                 if (item_index == bt_menu_selected_index) {
                     // --- Horizontal Scrolling Logic for Selected Item ---
-                    u8g2_uint_t text_width = u8g2.getStrWidth(device_name.c_str());
+                    u8g2_uint_t text_width = u8g2.getUTF8Width(device_name.c_str());
                     int text_area_width = available_width - 2; // -2 for padding at x=2
 
                     if (text_width > text_area_width) {
@@ -232,12 +227,12 @@ void DisplayManager::drawBluetoothMenu() {
 
                     u8g2.drawBox(0, y - line_height + 2, SCREEN_WIDTH, line_height);
                     u8g2.setDrawColor(0);
-                    u8g2.drawStr(2 - bt_text_scroll_offset_pixels, y, device_name.c_str());
+                    u8g2.drawUTF8(2 - bt_text_scroll_offset_pixels, y, device_name.c_str());
                     u8g2.setDrawColor(1);
                 } else {
                     // Clip non-selected items to prevent drawing over the scrollbar
                     u8g2.setClipWindow(0, y - line_height, available_width, y + 2);
-                    u8g2.drawStr(2, y, device_name.c_str());
+                    u8g2.drawUTF8(2, y, device_name.c_str());
                     u8g2.setMaxClipWindow(); // Reset clipping
                 }
                 y += line_height;
@@ -267,11 +262,11 @@ void DisplayManager::drawBluetoothMenu() {
 void DisplayManager::drawPlaylistMenu() {
     if (!playlist_manager) return;
 
-    u8g2.drawStr(0, 12, "Playlist");
+    u8g2.drawUTF8(0, 12, "Playlist");
 
     const int list_size = playlist_manager->getTrackCount();
     if (list_size == 0) {
-        u8g2.drawStr(0, 32, "No tracks on SD card.");
+        u8g2.drawUTF8(0, 32, "No tracks on SD card.");
     } else {
         const int max_items_on_screen = 4;
 
@@ -315,7 +310,7 @@ void DisplayManager::drawPlaylistMenu() {
 
             if (item_index == playlist_menu_selected_index) {
                 // --- Horizontal Scrolling Logic for Selected Item ---
-                u8g2_uint_t text_width = u8g2.getStrWidth(track_name.c_str());
+                u8g2_uint_t text_width = u8g2.getUTF8Width(track_name.c_str());
                 int text_area_width = available_width - 2; // -2 for padding at x=2
 
                 if (text_width > text_area_width) {
@@ -340,12 +335,12 @@ void DisplayManager::drawPlaylistMenu() {
 
                 u8g2.drawBox(0, y - line_height + 2, SCREEN_WIDTH, line_height);
                 u8g2.setDrawColor(0);
-                u8g2.drawStr(2 - playlist_text_scroll_offset_pixels, y, track_name.c_str());
+                u8g2.drawUTF8(2 - playlist_text_scroll_offset_pixels, y, track_name.c_str());
                 u8g2.setDrawColor(1);
             } else {
                 // Clip non-selected items to prevent drawing over the scrollbar
                 u8g2.setClipWindow(0, y - line_height, available_width, y + 2);
-                u8g2.drawStr(2, y, track_name.c_str());
+                u8g2.drawUTF8(2, y, track_name.c_str());
                 u8g2.setMaxClipWindow(); // Reset clipping
             }
             y += line_height;
@@ -416,29 +411,29 @@ void DisplayManager::drawProgressBar(int x, int y, int width, int height, float 
     snprintf(time_str, sizeof(time_str), "%d:%02d/%d:%02d", pos_min, pos_sec, dur_min, dur_sec);
 
     // Draw time to the right of progress bar
-    u8g2_uint_t time_width = u8g2.getStrWidth(time_str);
-    u8g2.drawStr(SCREEN_WIDTH - time_width, y + height - 1, time_str);
+    u8g2_uint_t time_width = u8g2.getUTF8Width(time_str);
+    u8g2.drawUTF8(SCREEN_WIDTH - time_width, y + height - 1, time_str);
 }
 
 void DisplayManager::drawScrollingText(int x, int y, int available_width, const char* text,
                                         TextScroller& scroller) {
-    u8g2_uint_t text_width = u8g2.getStrWidth(text);
+    u8g2_uint_t text_width = u8g2.getUTF8Width(text);
     int scroll_offset = scroller.update(text_width, available_width);
 
     // Set clipping window to prevent text overflow
     u8g2.setClipWindow(x, y - 11, x + available_width, y + 2);
-    u8g2.drawStr(x - scroll_offset, y, text);
+    u8g2.drawUTF8(x - scroll_offset, y, text);
     u8g2.setMaxClipWindow();
 }
 
 void DisplayManager::drawNowPlayingScreen() {
     if (!music_player || !bluetooth_manager) {
-        u8g2.drawStr(0, 32, "Managers not set!");
+        u8g2.drawUTF8(0, 32, "Managers not set!");
         return;
     }
 
     PlayerState player_state = music_player->getState();
-    const TrackMetadata& metadata = music_player->getCurrentMetadata();
+    const TrackInfo& metadata = music_player->getCurrentInfo();
 
     // Check if track changed to reset scrollers
     const char* current_title = metadata.title;
@@ -466,7 +461,7 @@ void DisplayManager::drawNowPlayingScreen() {
     const int np_progress_height = 6;
 
     // --- Row 1: Header "Now Playing" ---
-    u8g2.drawStr(0, np_header_y, "Now Playing");
+    u8g2.drawUTF8(0, np_header_y, "Now Playing");
 
     // --- Row 2: Play state icon + Title ---
     
@@ -497,17 +492,10 @@ void DisplayManager::drawNowPlayingScreen() {
     }
 
     // --- Row 5: Progress bar + time (Y=57) ---
-    uint32_t position_sec = bluetooth_manager->getPlaybackSeconds();
-    uint32_t duration_sec = 0;
-    float progress = 0.0f;
-
-    if (audio_processor != nullptr) {
-        duration_sec = audio_processor->getDurationSeconds();
-        if (duration_sec > 0) {
-            progress = (float)position_sec / (float)duration_sec;
-            if (progress > 1.0f) progress = 1.0f;
-        }
-    }
+    const uint32_t position_sec = music_player->getPositionMs() / 1000;
+    const uint32_t duration_sec = music_player->getDurationMs() / 1000;
+    float progress = duration_sec ? (float)position_sec / duration_sec : 0;
+    if (progress > 1.0f) progress = 1.0f;
 
     // Calculate progress bar width (leave space for time display)
     // Time format: "M:SS/M:SS" ~= 9 chars * 6 pixels = 54 pixels + padding
@@ -518,12 +506,12 @@ void DisplayManager::drawNowPlayingScreen() {
 
 void DisplayManager::drawVolumeScreen() {
     if (!bluetooth_manager) {
-        u8g2.drawStr(0, 32, "BT Manager not set!");
+        u8g2.drawUTF8(0, 32, "BT Manager not set!");
         return;
     }
 
     // Title
-    u8g2.drawStr(0, 12, "Volume");
+    u8g2.drawUTF8(0, 12, "Volume");
 
     // Get volume and convert to percentage (0-127 -> 0-100%)
     uint8_t volume = bluetooth_manager->getVolume();
@@ -532,8 +520,8 @@ void DisplayManager::drawVolumeScreen() {
     // Draw percentage centered
     char percent_str[8];
     snprintf(percent_str, sizeof(percent_str), "%d%%", percentage);
-    u8g2_uint_t text_width = u8g2.getStrWidth(percent_str);
-    u8g2.drawStr((SCREEN_WIDTH - text_width) / 2, 50, percent_str);
+    u8g2_uint_t text_width = u8g2.getUTF8Width(percent_str);
+    u8g2.drawUTF8((SCREEN_WIDTH - text_width) / 2, 50, percent_str);
 
     // Draw progress bar
     const int bar_x = 10;

@@ -1,501 +1,458 @@
 #include "BluetoothManager.h"
-#include "MusicPlayer.h"
-#include "AudioProcessor.h"
 
-// Static variable for callbacks
+#include <esp_bt.h>
+#include <esp_bt_device.h>
+#include <esp_bt_main.h>
+
+#include "AudioEngine.h"
+#include "MusicPlayer.h"
+
+// Arduino frees the Bluetooth memory at boot unless this returns true
+extern "C" bool btInUse() { return true; }
+
+static const uint8_t SCAN_LENGTH = 10;  // units of 1.28 s, then it starts again
+// Scanning and connecting use the same radio: wait for the scan to stop
+static const uint32_t SCAN_STOP_TIMEOUT_MS = 3000;
+static const uint32_t SCAN_CANCEL_RETRY_MS = 500;
+static const uint32_t CONNECT_TIMEOUT_MS = 20000;
+static const uint8_t CONNECT_RETRIES = 2;
+// Let the speaker finish its own setup before starting the audio
+static const uint32_t MEDIA_SETTLE_MS = 500;
+static const uint32_t MEDIA_TIMEOUT_MS = 3000;
+static const uint32_t VOLUME_INTERVAL_MS = 150;
+// Answers to our own commands arrive late and carry old values
+static const uint32_t VOLUME_ECHO_MS = 1000;
+
+enum { TL_CAPABILITIES, TL_VOLUME_CHANGE, TL_SET_VOLUME };
+
 BluetoothManager* BluetoothManager::instance = nullptr;
 
-// External references
-extern AudioProcessor audio_processor;
-
-// Size of the BT -> loop() event queue
-static const UBaseType_t BT_EVENT_QUEUE_LEN = 16;
-// Stack size for the library's BtAppT task (default is only 3072 bytes)
-static const int BT_APP_TASK_STACK_SIZE = 8192;
-// Max wait for the inquiry to stop before connecting anyway
-static const uint32_t DISCOVERY_STOP_TIMEOUT_MS = 3000;
-// Re-issue the cancel request while waiting (covers inquiry auto-restarts)
-static const uint32_t DISCOVERY_CANCEL_RETRY_MS = 500;
-// Give up an outgoing connection attempt after this time
-static const uint32_t CONNECT_TIMEOUT_MS = 20000;
-// Automatic retries when the sink does not answer the page (page timeout)
-static const uint8_t CONNECT_RETRIES = 2;
-// Min interval between two absolute-volume commands sent to the sink
-static const uint32_t VOLUME_SEND_INTERVAL_MS = 150;
-// Ignore volume read-back for this long after sending (acks of older values)
-static const uint32_t VOLUME_ECHO_GUARD_MS = 1000;
-
-BluetoothManager::BluetoothManager() :
-    event_queue(nullptr),
-    track_end_pending(false),
-    music_player(nullptr),
-    connected(false),
-    discovering(false),
-    connecting(false),
-    _connection_event_pending(false),
-    _cached_volume(64),      // Default to ~50% (64/127)
-    _last_polled_volume(64),
-    _volume_change_pending(false),
-    stack_started(false),
-    connect_pending(false),
-    connect_requested_ms(0),
-    connect_attempt_ms(0),
-    last_cancel_ms(0),
-    connect_retries_left(0),
-    volume_send_pending(false),
-    last_volume_send_ms(0),
-    devices_mutex(nullptr),
-    pcm_frames_sent(0) {
-    instance = this; // For static callbacks
-    // NOTE: BluetoothDevice contains a String: never memset() it.
-    memset(connected_device.address, 0, ESP_BD_ADDR_LEN);
-    memset(connecting_device.address, 0, ESP_BD_ADDR_LEN);
+BluetoothManager::BluetoothManager()
+    : music_player(nullptr), audio_engine(nullptr), events(nullptr), devices_lock(nullptr),
+      scan_wanted(false), scanning(false), link(Link::IDLE), link_since_ms(0), scan_cancel_ms(0),
+      retries_left(0), peer(), connection_event(false), media(Media::STOPPED), media_since_ms(0),
+      volume(64), remote_volume(false), volume_dirty(false), volume_sent_ms(0) {
+    instance = this;
 }
 
-void BluetoothManager::setMusicPlayer(MusicPlayer* player) {
-    music_player = player;
+static bool check(esp_err_t err, const char* what) {
+    if (err != ESP_OK) Serial.printf("Bluetooth error: %s: %s\n", what, esp_err_to_name(err));
+    return err == ESP_OK;
 }
 
-bool BluetoothManager::initialize(const String& local_name) {
-    if (!music_player) {
-        Serial.println("Error: MusicPlayer not set in BluetoothManager");
-        return false;
-    }
-    
-    Serial.println("Initializing Bluetooth...");
-    if (!devices_mutex) {
-        devices_mutex = xSemaphoreCreateMutex();
-        if (!devices_mutex) {
-            Serial.println("Error: cannot create Bluetooth device mutex");
-            return false;
-        }
-    }
-    if (!event_queue) {
-        event_queue = xQueueCreate(BT_EVENT_QUEUE_LEN, sizeof(BtEvent));
-        if (!event_queue) {
-            Serial.println("Error: cannot create Bluetooth event queue");
-            return false;
-        }
-    }
-    // Extra safety margin for the library's callback task
-    a2dp_source.set_event_stack_size(BT_APP_TASK_STACK_SIZE);
-    a2dp_source.set_local_name(local_name.c_str());
-    a2dp_source.set_data_callback(audioDataCallback);
-    a2dp_source.set_on_connection_state_changed(connectionStateCallback);
-    a2dp_source.set_avrc_passthru_command_callback(avrcCommandCallback);
-    a2dp_source.set_ssid_callback(ssid_callback);
-    a2dp_source.set_discovery_mode_callback(discovery_mode_callback);
-    // The app manages (re)connections itself: no hidden library retries
-    a2dp_source.set_auto_reconnect(false);
-    a2dp_source.disableLibraryReconnect();
-    
-    Serial.println("Bluetooth initialized successfully.");
-    return true;
-}
+bool BluetoothManager::initialize(const char* local_name) {
+    events = xQueueCreate(24, sizeof(Event));
+    devices_lock = xSemaphoreCreateMutex();
+    if (!events || !devices_lock) return false;
 
-void BluetoothManager::startDiscovery() {
-    // Do not start a new discovery if already connected, connecting, or discovering
-    if (connected || connecting || discovering) {
-        return;
-    }
-    Serial.println("Starting Bluetooth device discovery...");
-    if (devices_mutex && xSemaphoreTake(devices_mutex, portMAX_DELAY) == pdTRUE) {
-        discovered_devices.clear();
-        xSemaphoreGive(devices_mutex);
-    }
-    if (!stack_started) {
-        // First call: full stack initialisation (starts discovery by itself)
-        stack_started = true;
-        a2dp_source.start();
-    } else {
-        // Stack already running: just scan again
-        a2dp_source.restartDiscovery();
-    }
-}
-
-void BluetoothManager::stopDiscovery() {
-    // Unconditional: even if 'discovering' is false the library may be about
-    // to restart an inquiry, so always block that and cancel.
-    Serial.println("Stopping Bluetooth device discovery...");
-    a2dp_source.stopDiscoveryNow();
-    last_cancel_ms = millis();
-}
-
-bool BluetoothManager::isDiscovering() const {
-    return discovering;
-}
-
-std::vector<BluetoothDevice> BluetoothManager::getDiscoveredDevices() const {
-    std::vector<BluetoothDevice> snapshot;
-    if (devices_mutex && xSemaphoreTake(devices_mutex, portMAX_DELAY) == pdTRUE) {
-        snapshot = discovered_devices;
-        xSemaphoreGive(devices_mutex);
-    }
-    return snapshot;
-}
-
-size_t BluetoothManager::getDiscoveredDeviceCount() const {
-    size_t count = 0;
-    if (devices_mutex && xSemaphoreTake(devices_mutex, portMAX_DELAY) == pdTRUE) {
-        count = discovered_devices.size();
-        xSemaphoreGive(devices_mutex);
-    }
-    return count;
-}
-
-bool BluetoothManager::connect(const BluetoothDevice& device) {
-    if (connected || connecting) return false;
-    Serial.printf("Connection requested: %s\n", device.name.c_str());
-    connecting_device = device;
-    connecting = true;
-    // Step 1: stop scanning. Step 2 (actual connect) happens in
-    // serviceConnection() once the inquiry has stopped.
-    stopDiscovery();
-    connect_pending = true;
-    connect_requested_ms = millis();
-    connect_attempt_ms = 0;
-    connect_retries_left = CONNECT_RETRIES;
-    return true;
-}
-
-// Called from processEvents() (loop context)
-void BluetoothManager::serviceConnection() {
-    const uint32_t now = millis();
-
-    if (connect_pending) {
-        const bool timed_out = (now - connect_requested_ms) >= DISCOVERY_STOP_TIMEOUT_MS;
-        if (discovering && !timed_out) {
-            // Inquiry still running (or auto-restarted): ask again
-            if (now - last_cancel_ms >= DISCOVERY_CANCEL_RETRY_MS) stopDiscovery();
-            return;
-        }
-        connect_pending = false;
-        connect_attempt_ms = now ? now : 1;
-        Serial.printf("Connecting to device: %s\n", connecting_device.name.c_str());
-        if (!a2dp_source.connectNow(connecting_device.address)) {
-            abortConnection("connect request rejected");
-        }
-        return;
-    }
-
-    if (connect_attempt_ms != 0 && !connected &&
-        (now - connect_attempt_ms) >= CONNECT_TIMEOUT_MS) {
-        abortConnection("timeout");
-    }
-}
-
-void BluetoothManager::abortConnection(const char* reason) {
-    Serial.printf("Connection to %s aborted (%s)\n", connecting_device.name.c_str(), reason);
-    if (connect_attempt_ms != 0) {
-        esp_a2d_source_disconnect(connecting_device.address);
-    }
-    connect_pending = false;
-    connect_attempt_ms = 0;
-    connecting = false;
-    startDiscovery();
-}
-
-void BluetoothManager::disconnect() {
-    // The library's disconnect() targets its internal "last connection"
-    // address, which is never set when connecting via connect_to(): address
-    // the peer explicitly instead.
-    if (connected) {
-        Serial.printf("Disconnecting from %s...\n", connected_device.name.c_str());
-        esp_a2d_source_disconnect(connected_device.address);
-    } else if (connecting) {
-        abortConnection("cancelled by user");
-    }
-}
-
-bool BluetoothManager::isConnected() const {
-    return connected;
-}
-
-bool BluetoothManager::isConnecting() const {
-    return connecting;
-}
-
-String BluetoothManager::getConnectedDeviceName() const {
-    return connected_device.name;
-}
-
-String BluetoothManager::getConnectingDeviceName() const {
-    return connecting_device.name;
-}
-
-bool BluetoothManager::hasConnectionEvent() const {
-    return _connection_event_pending;
-}
-
-void BluetoothManager::consumeConnectionEvent() {
-    _connection_event_pending = false;
-}
-
-// --- Volume Control ---
-
-void BluetoothManager::setVolume(uint8_t volume) {
-    if (volume > 127) volume = 127;
-    _cached_volume = volume;
-    // Sent by serviceVolume(): fast key presses collapse into few commands
-    volume_send_pending = true;
-    Serial.printf("Volume set to: %d (%d%%)\n", volume, (volume * 100) / 127);
-}
-
-// Called from processEvents() (loop context)
-void BluetoothManager::serviceVolume() {
-    if (!volume_send_pending) return;
-    const uint32_t now = millis();
-    if (!connected) {
-        a2dp_source.set_volume(_cached_volume); // local only, sent on connect
-        volume_send_pending = false;
-        return;
-    }
-    if (now - last_volume_send_ms < VOLUME_SEND_INTERVAL_MS) return;
-    a2dp_source.sendVolume(_cached_volume);
-    _last_polled_volume = _cached_volume;
-    last_volume_send_ms = now;
-    volume_send_pending = false;
-}
-
-uint8_t BluetoothManager::getVolume() const {
-    return _cached_volume;
-}
-
-void BluetoothManager::volumeUp(uint8_t step) {
-    int new_volume = _cached_volume + step;
-    if (new_volume > 127) new_volume = 127;
-    setVolume((uint8_t)new_volume);
-}
-
-void BluetoothManager::volumeDown(uint8_t step) {
-    int new_volume = _cached_volume - step;
-    if (new_volume < 0) new_volume = 0;
-    setVolume((uint8_t)new_volume);
-}
-
-bool BluetoothManager::hasVolumeChanged() {
-    // Only poll volume when connected, otherwise get_volume() returns 0.
-    // Skip while our own commands are pending/being acknowledged: those acks
-    // carry older values and are not real remote changes.
-    if (!connected || volume_send_pending ||
-        (millis() - last_volume_send_ms) < VOLUME_ECHO_GUARD_MS) {
-        return _volume_change_pending;
-    }
-
-    uint8_t current_volume = a2dp_source.get_volume();
-    if (current_volume != _last_polled_volume) {
-        _last_polled_volume = current_volume;
-        if (current_volume != _cached_volume) {
-            _cached_volume = current_volume;
-            _volume_change_pending = true;
-            Serial.printf("Remote volume change detected: %d (%d%%)\n", current_volume, (current_volume * 100) / 127);
-        }
-    }
-    return _volume_change_pending;
-}
-
-void BluetoothManager::consumeVolumeChangeEvent() {
-    _volume_change_pending = false;
-}
-
-// --- Playback Position Tracking ---
-
-void BluetoothManager::resetPlaybackPosition() {
-    pcm_frames_sent = 0;
-}
-
-uint32_t BluetoothManager::getPlaybackSeconds() const {
-    return pcm_frames_sent.load() / SAMPLE_RATE;
-}
-
-// --- Library Callback Implementations ---
-
-bool BluetoothManager::ssid_callback(const char* ssid, esp_bd_addr_t address, int rssi) {
-    if (!instance || ssid == nullptr || strlen(ssid) == 0) {
+    // Classic Bluetooth only: about 30 KB of RAM come back from BLE
+    esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
+    esp_bt_controller_config_t config = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+    config.mode = ESP_BT_MODE_CLASSIC_BT;
+    if (!check(esp_bt_controller_init(&config), "controller init") ||
+        !check(esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT), "controller enable") ||
+        !check(esp_bluedroid_init(), "stack init") ||
+        !check(esp_bluedroid_enable(), "stack enable")) {
         return false;
     }
 
-    if (!instance->devices_mutex ||
-        xSemaphoreTake(instance->devices_mutex, pdMS_TO_TICKS(50)) != pdTRUE) {
-        return false; // UI is holding the list: the device will be seen again
+    esp_bt_dev_set_device_name(local_name);
+    esp_bt_gap_register_callback(onGap);
+
+    // No screen or keyboard for the pairing, and the usual PIN for old devices
+    esp_bt_io_cap_t io = ESP_BT_IO_CAP_NONE;
+    esp_bt_gap_set_security_param(ESP_BT_SP_IOCAP_MODE, &io, sizeof(io));
+    esp_bt_pin_code_t pin = {'0', '0', '0', '0'};
+    esp_bt_gap_set_pin(ESP_BT_PIN_TYPE_FIXED, 4, pin);
+
+    // AVRCP must be ready before A2DP
+    esp_avrc_ct_register_callback(onAvrcController);
+    esp_avrc_tg_register_callback(onAvrcTarget);
+    if (!check(esp_avrc_ct_init(), "remote control init") ||
+        !check(esp_avrc_tg_init(), "remote target init")) {
+        return false;
     }
 
-    bool known = false;
-    for (const auto& dev : instance->discovered_devices) {
-        if (memcmp(dev.address, address, ESP_BD_ADDR_LEN) == 0) {
-            known = true;
+    esp_a2d_register_callback(onA2dp);
+    esp_a2d_source_register_data_callback(onAudioData);
+    if (!check(esp_a2d_source_init(), "audio source init")) return false;
+    esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+    return true;
+}
+
+// --- Callbacks: Bluetooth task, never block here ---
+
+void BluetoothManager::post(Event::Type type, uint8_t value, bool ok, const uint8_t* address) {
+    if (!instance || !instance->events) return;
+    Event e = {};
+    e.type = type;
+    e.value = value;
+    e.ok = ok;
+    if (address) memcpy(e.address, address, ESP_BD_ADDR_LEN);
+    if (xQueueSend(instance->events, &e, 0) != pdTRUE) {
+        ESP_LOGW("BT", "event queue full, %d dropped", (int)type);
+    }
+}
+
+void BluetoothManager::onGap(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t* param) {
+    switch (event) {
+        case ESP_BT_GAP_DISC_RES_EVT:
+            instance->addDevice(param);
             break;
+        case ESP_BT_GAP_DISC_STATE_CHANGED_EVT:
+            instance->scanning = param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STARTED;
+            if (!instance->scanning) post(Event::SCAN_STOPPED);
+            break;
+        case ESP_BT_GAP_CFM_REQ_EVT:
+            esp_bt_gap_ssp_confirm_reply(param->cfm_req.bda, true);
+            break;
+        case ESP_BT_GAP_AUTH_CMPL_EVT:
+            if (param->auth_cmpl.stat != ESP_BT_STATUS_SUCCESS) {
+                ESP_LOGW("BT", "pairing failed, status %d", param->auth_cmpl.stat);
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+void BluetoothManager::addDevice(const esp_bt_gap_cb_param_t* param) {
+    char name[ESP_BT_GAP_MAX_BDNAME_LEN + 1] = "";
+    uint32_t cod = 0;
+    int rssi = -127;
+    for (int i = 0; i < param->disc_res.num_prop; i++) {
+        const esp_bt_gap_dev_prop_t& p = param->disc_res.prop[i];
+        if (p.type == ESP_BT_GAP_DEV_PROP_COD) {
+            cod = *(uint32_t*)p.val;
+        } else if (p.type == ESP_BT_GAP_DEV_PROP_RSSI) {
+            rssi = *(int8_t*)p.val;
+        } else if (p.type == ESP_BT_GAP_DEV_PROP_BDNAME || p.type == ESP_BT_GAP_DEV_PROP_EIR) {
+            const char* text = (const char*)p.val;
+            uint8_t len = p.len;
+            if (p.type == ESP_BT_GAP_DEV_PROP_EIR) {
+                uint8_t* eir = (uint8_t*)p.val;
+                text = (const char*)esp_bt_gap_resolve_eir_data(eir, ESP_BT_EIR_TYPE_CMPL_LOCAL_NAME, &len);
+                if (!text) text = (const char*)esp_bt_gap_resolve_eir_data(eir, ESP_BT_EIR_TYPE_SHORT_LOCAL_NAME, &len);
+            }
+            if (text && len > 0 && !name[0]) {
+                if (len > ESP_BT_GAP_MAX_BDNAME_LEN) len = ESP_BT_GAP_MAX_BDNAME_LEN;
+                memcpy(name, text, len);
+                name[len] = '\0';
+            }
+        }
+    }
+
+    const bool plays_audio = esp_bt_gap_is_valid_cod(cod) &&
+                             (esp_bt_gap_get_cod_major_dev(cod) == ESP_BT_COD_MAJOR_DEV_AV ||
+                              (esp_bt_gap_get_cod_srvc(cod) & (ESP_BT_COD_SRVC_RENDERING | ESP_BT_COD_SRVC_AUDIO)));
+    if (!plays_audio || !name[0]) return;
+
+    if (xSemaphoreTake(devices_lock, pdMS_TO_TICKS(20)) != pdTRUE) return;  // seen again soon
+    bool known = false;
+    for (auto& d : devices) {
+        if (memcmp(d.address, param->disc_res.bda, ESP_BD_ADDR_LEN) == 0) {
+            d.rssi = rssi;
+            known = true;
         }
     }
     if (!known) {
-        BluetoothDevice new_device;
-        new_device.name = String(ssid);
-        memcpy(new_device.address, address, ESP_BD_ADDR_LEN);
-        instance->discovered_devices.push_back(new_device);
+        BluetoothDevice d;
+        d.name = name;
+        d.rssi = rssi;
+        memcpy(d.address, param->disc_res.bda, ESP_BD_ADDR_LEN);
+        devices.push_back(d);
     }
-    xSemaphoreGive(instance->devices_mutex);
-
-    if (!known) Serial.printf("Found Device: %s, RSSI: %d\n", ssid, rssi);
-    // false = never let the library auto-connect: the user picks the device
-    return false;
+    xSemaphoreGive(devices_lock);
 }
 
-void BluetoothManager::discovery_mode_callback(esp_bt_gap_discovery_state_t state) {
-    if (!instance) return;
-    if (state == ESP_BT_GAP_DISCOVERY_STOPPED) {
-        Serial.println("Bluetooth discovery stopped.");
-        instance->discovering = false;
-    } else {
-        Serial.println("Bluetooth discovery started.");
-        instance->discovering = true;
-    }
-}
-
-void BluetoothManager::connectionStateCallback(esp_a2d_connection_state_t state, void* ptr) {
-    if (!instance) return;
-
-    Serial.print("A2DP connection state: ");
-    switch (state) {
-        case ESP_A2D_CONNECTION_STATE_DISCONNECTED:
-            Serial.println("DISCONNECTED");
-            instance->connected = false;
-            // A stale DISCONNECTED must not hide a connection we are about
-            // to open (see serviceConnection())
-            if (!instance->connect_pending) instance->connecting = false;
-            postEvent(BtEventType::DISCONNECTED);
+void BluetoothManager::onA2dp(esp_a2d_cb_event_t event, esp_a2d_cb_param_t* param) {
+    switch (event) {
+        case ESP_A2D_CONNECTION_STATE_EVT:
+            post(Event::CONNECTION, param->conn_stat.state, true, param->conn_stat.remote_bda);
             break;
-        case ESP_A2D_CONNECTION_STATE_CONNECTING:
-            Serial.println("CONNECTING");
-            instance->connecting = true;
-            instance->connected = false;
+        case ESP_A2D_AUDIO_STATE_EVT:
+            post(Event::AUDIO_STATE, param->audio_stat.state);
             break;
-        case ESP_A2D_CONNECTION_STATE_CONNECTED:
-            Serial.println("CONNECTED");
-            instance->connecting = false;
-            instance->connected = true;
-            postEvent(BtEventType::CONNECTED);
+        case ESP_A2D_MEDIA_CTRL_ACK_EVT:
+            post(Event::MEDIA_ACK, param->media_ctrl_stat.cmd,
+                 param->media_ctrl_stat.status == ESP_A2D_MEDIA_CTRL_ACK_SUCCESS);
             break;
-        case ESP_A2D_CONNECTION_STATE_DISCONNECTING:
-            Serial.println("DISCONNECTING");
-            instance->connecting = true; // Treat disconnecting as a form of "connecting" state for UI feedback
-            instance->connected = false;
+        default:
             break;
     }
 }
 
-// --- Audio Data Callback ---
-int32_t BluetoothManager::audioDataCallback(uint8_t* data, int32_t len) {
-    if (!data || len <= 0) return 0;
-    if (!instance || !instance->music_player) {
-        memset(data, 0, len);
-        return 0;
-    }
-
-    PlayerState state = instance->music_player->getState();
-    if (state == PlayerState::STOPPED || state == PlayerState::PAUSED) {
-        memset(data, 0, len);
-        return len;
-    }
-
-    int32_t result = audio_processor.readAudioData(data, len);
-
-    if (result == 0) {
-        // End of track: ask loop() to open the next one (only once)
-        if (!instance->track_end_pending.exchange(true)) {
-            postEvent(BtEventType::TRACK_FINISHED);
-        }
-        memset(data, 0, len);
-        return len;
-    }
-
-    // Track PCM frames sent for playback position (4 bytes per frame)
-    instance->pcm_frames_sent += (uint32_t)result / 4;
-
-    return result;
+int32_t BluetoothManager::onAudioData(uint8_t* data, int32_t len) {
+    if (!data || len <= 0 || !instance->audio_engine) return 0;
+    instance->audio_engine->read((int16_t*)data, len / 4);
+    return len;
 }
 
-void BluetoothManager::avrcCommandCallback(uint8_t key, bool isReleased) {
-    if (!instance || !isReleased) return;
-    postEvent(BtEventType::AVRC_COMMAND, key);
-}
-
-// --- Deferred event processing (runs in loop() context) ---
-
-void BluetoothManager::postEvent(BtEventType type, uint8_t key) {
-    if (!instance || !instance->event_queue) return;
-    BtEvent ev{type, key};
-    // Never block inside a Bluetooth callback
-    if (xQueueSend(instance->event_queue, &ev, 0) != pdTRUE) {
-        // Queue full: drop the event (logged with ESP_LOG to stay lightweight)
-        ESP_LOGW("BTM", "BT event queue full, event %d dropped", (int)type);
-    }
-}
-
-void BluetoothManager::processEvents() {
-    if (!event_queue) return;
-    serviceConnection();
-    serviceVolume();
-    BtEvent ev;
-    while (xQueueReceive(event_queue, &ev, 0) == pdTRUE) {
-        switch (ev.type) {
-            case BtEventType::CONNECTED:
-                connect_pending = false;
-                connect_attempt_ms = 0;
-                // Make sure no inquiry runs while streaming
-                a2dp_source.stopDiscoveryNow();
-                connected_device = connecting_device;
-                Serial.printf("Stored connected device: %s\n", connected_device.name.c_str());
-                setVolume(_cached_volume); // Restore last used volume
-                track_end_pending = false;
-                if (music_player) music_player->notifyConnectionStateChanged(true);
-                _connection_event_pending = true; // Signal the UI
-                break;
-
-            case BtEventType::DISCONNECTED:
-                if (connect_pending) {
-                    // Stale event from a previous link while we are still
-                    // waiting to start a new connection: ignore it
-                    break;
-                }
-                if (connect_attempt_ms != 0 && connect_retries_left > 0) {
-                    // Outgoing attempt failed (typically a page timeout):
-                    // retry instead of going back to the device list
-                    connect_retries_left--;
-                    Serial.printf("Connection failed, retrying (%u left)...\n",
-                                  (unsigned)connect_retries_left);
-                    connecting = true;
-                    connect_pending = true;
-                    connect_requested_ms = millis();
-                    connect_attempt_ms = 0;
-                    break;
-                }
-                connect_attempt_ms = 0;
-                connected_device = BluetoothDevice();
-                memset(connected_device.address, 0, ESP_BD_ADDR_LEN);
-                if (music_player) music_player->notifyConnectionStateChanged(false);
-                startDiscovery();
-                break;
-
-            case BtEventType::TRACK_FINISHED:
-                if (music_player) music_player->notifyTrackFinished();
-                track_end_pending = false;
-                break;
-
-            case BtEventType::AVRC_COMMAND: {
-                if (!music_player) break;
-                Serial.print("AVRC Command: ");
-                switch (ev.key) {
-                    case ESP_AVRC_PT_CMD_PLAY:     Serial.println("PLAY");        music_player->executeCommand(PlayerCommand::PLAY); break;
-                    case ESP_AVRC_PT_CMD_PAUSE:    Serial.println("PAUSE");       music_player->executeCommand(PlayerCommand::PAUSE); break;
-                    case ESP_AVRC_PT_CMD_STOP:     Serial.println("STOP");        music_player->executeCommand(PlayerCommand::STOP); break;
-                    case ESP_AVRC_PT_CMD_FORWARD:  Serial.println("NEXT");        music_player->executeCommand(PlayerCommand::NEXT_TRACK); break;
-                    case ESP_AVRC_PT_CMD_BACKWARD: Serial.println("PREVIOUS");    music_player->executeCommand(PlayerCommand::PREV_TRACK); break;
-                    case ESP_AVRC_PT_CMD_VOL_UP:   Serial.println("VOLUME UP");   music_player->executeCommand(PlayerCommand::VOLUME_UP); break;
-                    case ESP_AVRC_PT_CMD_VOL_DOWN: Serial.println("VOLUME DOWN"); music_player->executeCommand(PlayerCommand::VOLUME_DOWN); break;
-                    default: Serial.printf("Unknown: 0x%02X\n", ev.key); break;
-                }
-                break;
+void BluetoothManager::onAvrcController(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t* param) {
+    switch (event) {
+        case ESP_AVRC_CT_CONNECTION_STATE_EVT:
+            if (param->conn_stat.connected) {
+                esp_avrc_ct_send_get_rn_capabilities_cmd(TL_CAPABILITIES);
+            } else {
+                post(Event::VOLUME_SUPPORT, 0, false);
             }
+            break;
+        case ESP_AVRC_CT_GET_RN_CAPABILITIES_RSP_EVT:
+            if (esp_avrc_rn_evt_bit_mask_operation(ESP_AVRC_BIT_MASK_OP_TEST, &param->get_rn_caps_rsp.evt_set,
+                                                   ESP_AVRC_RN_VOLUME_CHANGE)) {
+                esp_avrc_ct_send_register_notification_cmd(TL_VOLUME_CHANGE, ESP_AVRC_RN_VOLUME_CHANGE, 0);
+                post(Event::VOLUME_SUPPORT, 0, true);
+            }
+            break;
+        case ESP_AVRC_CT_CHANGE_NOTIFY_EVT:
+            if (param->change_ntf.event_id == ESP_AVRC_RN_VOLUME_CHANGE) {
+                post(Event::REMOTE_VOLUME, param->change_ntf.event_parameter.volume);
+                // A notification is sent only once: ask for the next one
+                esp_avrc_ct_send_register_notification_cmd(TL_VOLUME_CHANGE, ESP_AVRC_RN_VOLUME_CHANGE, 0);
+            }
+            break;
+        case ESP_AVRC_CT_SET_ABSOLUTE_VOLUME_RSP_EVT:
+            post(Event::VOLUME_ACK, param->set_volume_rsp.volume);
+            break;
+        default:
+            break;
+    }
+}
+
+void BluetoothManager::onAvrcTarget(esp_avrc_tg_cb_event_t event, esp_avrc_tg_cb_param_t* param) {
+    // Buttons on the headphones. Act when they are released.
+    if (event == ESP_AVRC_TG_PASSTHROUGH_CMD_EVT && param->psth_cmd.key_state == 1) {
+        post(Event::BUTTON, param->psth_cmd.key_code);
+    }
+}
+
+// --- loop() ---
+
+void BluetoothManager::update() {
+    if (!events) return;
+    Event e;
+    while (xQueueReceive(events, &e, 0) == pdTRUE) handle(e);
+    updateLink();
+    updateMedia();
+    updateVolume();
+}
+
+void BluetoothManager::handle(const Event& e) {
+    switch (e.type) {
+        case Event::SCAN_STOPPED:
+            if (scan_wanted && link == Link::IDLE) {
+                esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, SCAN_LENGTH, 0);
+            }
+            break;
+        case Event::CONNECTION:
+            handleConnection(e);
+            break;
+        case Event::AUDIO_STATE:
+            if (link != Link::CONNECTED) break;
+            media = e.value == ESP_A2D_AUDIO_STATE_STARTED ? Media::STREAMING : Media::STOPPED;
+            media_since_ms = millis();
+            Serial.printf("Bluetooth audio %s\n", isStreaming() ? "started" : "stopped");
+            break;
+        case Event::MEDIA_ACK:
+            if (e.value == ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY && media == Media::CHECKING) {
+                media = e.ok ? Media::STARTING : Media::STOPPED;
+                media_since_ms = millis();
+                if (e.ok) esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START);
+            } else if (e.value == ESP_A2D_MEDIA_CTRL_START && media == Media::STARTING && !e.ok) {
+                media = Media::STOPPED;
+                media_since_ms = millis();
+            }
+            break;
+        case Event::VOLUME_SUPPORT:
+            remote_volume = e.ok;
+            volume_dirty = true;
+            break;
+        case Event::VOLUME_ACK:
+        case Event::REMOTE_VOLUME:
+            // Ignore the echo of our own commands, or two values in flight
+            // could chase each other forever
+            if (volume_dirty || millis() - volume_sent_ms < VOLUME_ECHO_MS) break;
+            if (e.type == Event::REMOTE_VOLUME && e.value != volume) {
+                volume = e.value;
+                Serial.printf("Volume changed on the speaker: %d\n", volume);
+            }
+            break;
+        case Event::BUTTON:
+            handleButton(e.value);
+            break;
+    }
+}
+
+// --- Discovery ---
+
+void BluetoothManager::startDiscovery() {
+    if (link != Link::IDLE || scan_wanted) return;
+    xSemaphoreTake(devices_lock, portMAX_DELAY);
+    devices.clear();
+    xSemaphoreGive(devices_lock);
+    scan_wanted = true;
+    Serial.println("Bluetooth scan started");
+    if (!scanning) esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, SCAN_LENGTH, 0);
+}
+
+void BluetoothManager::stopDiscovery() {
+    scan_wanted = false;
+    scan_cancel_ms = millis();
+    if (scanning) esp_bt_gap_cancel_discovery();
+}
+
+std::vector<BluetoothDevice> BluetoothManager::getDiscoveredDevices() const {
+    std::vector<BluetoothDevice> copy;
+    if (!devices_lock) return copy;
+    xSemaphoreTake(devices_lock, portMAX_DELAY);
+    copy = devices;
+    xSemaphoreGive(devices_lock);
+    return copy;
+}
+
+size_t BluetoothManager::getDiscoveredDeviceCount() const {
+    if (!devices_lock) return 0;
+    xSemaphoreTake(devices_lock, portMAX_DELAY);
+    const size_t count = devices.size();
+    xSemaphoreGive(devices_lock);
+    return count;
+}
+
+// --- Connection ---
+
+bool BluetoothManager::connect(const BluetoothDevice& device) {
+    if (link != Link::IDLE) return false;
+    peer = device;
+    retries_left = CONNECT_RETRIES;
+    stopDiscovery();
+    link = Link::STOPPING_SCAN;
+    link_since_ms = millis();
+    return true;
+}
+
+void BluetoothManager::disconnect() {
+    if (link == Link::IDLE) return;
+    Serial.printf("Disconnecting from %s\n", peer.name.c_str());
+    const bool was_connected = link == Link::CONNECTED;
+    if (link != Link::STOPPING_SCAN) esp_a2d_source_disconnect(peer.address);
+    // When connected, wait for the confirmation of the stack
+    if (!was_connected) linkLost("cancelled");
+}
+
+bool BluetoothManager::consumeConnectionEvent() {
+    const bool pending = connection_event;
+    connection_event = false;
+    return pending;
+}
+
+void BluetoothManager::openLink() {
+    Serial.printf("Connecting to %s\n", peer.name.c_str());
+    link = Link::CONNECTING;
+    link_since_ms = millis();
+    if (esp_a2d_source_connect(peer.address) != ESP_OK) linkLost("request refused");
+}
+
+void BluetoothManager::linkLost(const char* reason) {
+    Serial.printf("Not connected to %s: %s\n", peer.name.c_str(), reason);
+    const bool was_connected = link == Link::CONNECTED;
+    link = Link::IDLE;
+    media = Media::STOPPED;
+    remote_volume = false;
+    peer = BluetoothDevice();
+    if (was_connected && music_player) music_player->onDisconnected();
+    startDiscovery();
+}
+
+void BluetoothManager::handleConnection(const Event& e) {
+    if (link == Link::IDLE || memcmp(e.address, peer.address, ESP_BD_ADDR_LEN) != 0) {
+        // Nobody asked for this link
+        if (e.value == ESP_A2D_CONNECTION_STATE_CONNECTED) {
+            esp_bd_addr_t address;
+            memcpy(address, e.address, sizeof(address));
+            esp_a2d_source_disconnect(address);
         }
+        return;
+    }
+    if (e.value == ESP_A2D_CONNECTION_STATE_CONNECTED) {
+        Serial.printf("Connected to %s\n", peer.name.c_str());
+        link = Link::CONNECTED;
+        link_since_ms = media_since_ms = millis();
+        media = Media::STOPPED;
+        volume_dirty = true;
+        connection_event = true;
+        if (music_player) music_player->onConnected();
+    } else if (e.value == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
+        if (link == Link::STOPPING_SCAN) return;  // from the previous link
+        if (link == Link::CONNECTING && retries_left > 0) {
+            // Often the speaker just does not answer the first call
+            retries_left--;
+            link = Link::STOPPING_SCAN;
+            link_since_ms = millis();
+            return;
+        }
+        linkLost(link == Link::CONNECTED ? "link closed" : "no answer");
+    }
+}
+
+void BluetoothManager::updateLink() {
+    const uint32_t now = millis();
+    if (link == Link::STOPPING_SCAN) {
+        if (!scanning || now - link_since_ms > SCAN_STOP_TIMEOUT_MS) {
+            openLink();
+        } else if (now - scan_cancel_ms > SCAN_CANCEL_RETRY_MS) {
+            stopDiscovery();
+        }
+    } else if (link == Link::CONNECTING && now - link_since_ms > CONNECT_TIMEOUT_MS) {
+        esp_a2d_source_disconnect(peer.address);
+        linkLost("timeout");
+    }
+}
+
+// Keeps the audio stream running while connected. During a pause it carries
+// silence: many speakers switch off or click when the stream stops.
+void BluetoothManager::updateMedia() {
+    if (link != Link::CONNECTED) return;
+    const uint32_t elapsed = millis() - media_since_ms;
+    if (media == Media::STOPPED && elapsed > MEDIA_SETTLE_MS) {
+        media = Media::CHECKING;
+        media_since_ms = millis();
+        esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
+    } else if ((media == Media::CHECKING || media == Media::STARTING) && elapsed > MEDIA_TIMEOUT_MS) {
+        media = Media::STOPPED;
+        media_since_ms = millis();
+    }
+}
+
+// --- Volume ---
+
+void BluetoothManager::setVolume(uint8_t value) {
+    volume = value > 127 ? 127 : value;
+    volume_dirty = true;
+}
+
+void BluetoothManager::updateVolume() {
+    if (!volume_dirty) return;
+    // Quick presses become a single command
+    if (remote_volume && millis() - volume_sent_ms < VOLUME_INTERVAL_MS) return;
+    volume_dirty = false;
+    if (remote_volume) {
+        volume_sent_ms = millis();
+        esp_avrc_ct_send_set_absolute_volume_cmd(TL_SET_VOLUME, volume);
+    }
+    // Either the speaker or this board lowers the volume, never both
+    if (audio_engine) audio_engine->setVolume(remote_volume ? 127 : volume);
+}
+
+void BluetoothManager::handleButton(uint8_t key) {
+    if (!music_player) return;
+    switch (key) {
+        case ESP_AVRC_PT_CMD_PLAY:     music_player->executeCommand(PlayerCommand::PLAY); break;
+        case ESP_AVRC_PT_CMD_PAUSE:    music_player->executeCommand(PlayerCommand::PAUSE); break;
+        case ESP_AVRC_PT_CMD_STOP:     music_player->executeCommand(PlayerCommand::STOP); break;
+        case ESP_AVRC_PT_CMD_FORWARD:  music_player->executeCommand(PlayerCommand::NEXT_TRACK); break;
+        case ESP_AVRC_PT_CMD_BACKWARD: music_player->executeCommand(PlayerCommand::PREV_TRACK); break;
+        case ESP_AVRC_PT_CMD_VOL_UP:   volumeUp(); break;
+        case ESP_AVRC_PT_CMD_VOL_DOWN: volumeDown(); break;
+        default: Serial.printf("Unknown remote key 0x%02X\n", key); break;
     }
 }

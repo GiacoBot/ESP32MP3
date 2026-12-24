@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <esp_ota_ops.h>
 
+#include "AudioEngine.h"
 #include "BluetoothManager.h"
 #include "Maintenance.h"
 #include "MusicPlayer.h"
@@ -11,6 +12,7 @@
 extern MusicPlayer music_player;
 extern PlaylistManager playlist_manager;
 extern BluetoothManager bluetooth_manager;
+extern AudioEngine audio_engine;
 
 namespace {
 
@@ -36,17 +38,30 @@ void printStatus() {
                   (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                   (unsigned)ESP.getPsramSize(), (unsigned)ESP.getFreePsram());
+    const AudioEngine::Stats audio = audio_engine.stats();
     // BTC_TASK also runs the A2DP audio callback
-    Serial.printf("stack free loop=%u BTC_TASK=%u BtAppT=%u\n",
-                  (unsigned)uxTaskGetStackHighWaterMark(nullptr), stackFree("BTC_TASK"),
-                  stackFree("BtAppT"));
-    Serial.printf("bt=%s device=\"%s\" volume=%u\n", bt,
-                  bluetooth_manager.getConnectedDeviceName().c_str(),
-                  bluetooth_manager.getVolume());
-    Serial.printf("player=%s track=%d/%d pos=%u title=\"%s\"\n", player,
-                  music_player.getCurrentTrackIndex(), music_player.getTrackCount(),
-                  (unsigned)bluetooth_manager.getPlaybackSeconds(),
-                  music_player.getCurrentTrackName().c_str());
+    Serial.printf("stack free loop=%u audio=%u BTC_TASK=%u\n",
+                  (unsigned)uxTaskGetStackHighWaterMark(nullptr), audio.stack_free,
+                  stackFree("BTC_TASK"));
+    Serial.printf("bt=%s device=\"%s\" streaming=%d volume=%u%s\n", bt,
+                  bluetooth_manager.getPeerName().c_str(), bluetooth_manager.isStreaming(),
+                  bluetooth_manager.getVolume(), bluetooth_manager.hasRemoteVolume() ? " (speaker)" : "");
+    Serial.printf("player=%s track=%d/%u pos=%.1f/%.1f title=\"%s\" artist=\"%s\"\n", player,
+                  music_player.getCurrentTrackIndex(), (unsigned)playlist_manager.getTrackCount(),
+                  music_player.getPositionMs() / 1000.0, music_player.getDurationMs() / 1000.0,
+                  music_player.getCurrentInfo().title, music_player.getCurrentInfo().artist);
+    const uint32_t sd_ms = SdFileSource::totalMs();
+    Serial.printf("audio rate=%u cpu=%u%% buffer=%ums lowest=%ums underruns=%u | sd %u KB at %u KB/s\n",
+                  audio.sample_rate, audio.cpu_percent, audio.buffered_ms, audio.min_buffer_ms,
+                  audio.underruns, SdFileSource::totalKBytes(),
+                  sd_ms ? (uint32_t)((uint64_t)SdFileSource::totalKBytes() * 1000 / sd_ms) : 0);
+}
+
+bool parseAddress(const char* text, uint8_t* address) {
+    unsigned v[6];
+    if (!text || sscanf(text, "%x:%x:%x:%x:%x:%x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) != 6) return false;
+    for (int i = 0; i < 6; i++) address[i] = v[i];
+    return true;
 }
 
 void execute(char* line) {
@@ -57,7 +72,7 @@ void execute(char* line) {
 
     if (!strcmp(line, "help")) {
         Serial.println("status | play [n] | pause | next | prev | vol <0-127> | ls [from] |\n"
-                       "scan | devices | connect <n> | disconnect | reboot");
+                       "scan | devices | connect <n or address> | disconnect | reboot");
     } else if (!strcmp(line, "status")) {
         printStatus();
     } else if (!strcmp(line, "play")) {
@@ -82,12 +97,19 @@ void execute(char* line) {
     } else if (!strcmp(line, "devices")) {
         int i = 0;
         for (const auto& device : bluetooth_manager.getDiscoveredDevices()) {
-            Serial.printf("%d %s\n", i++, device.name.c_str());
+            const uint8_t* a = device.address;
+            Serial.printf("%d %02x:%02x:%02x:%02x:%02x:%02x %d dBm %s\n", i++, a[0], a[1], a[2], a[3], a[4],
+                          a[5], device.rssi, device.name.c_str());
         }
     } else if (!strcmp(line, "connect")) {
         const auto devices = bluetooth_manager.getDiscoveredDevices();
-        ok = number >= 0 && number < (int)devices.size() &&
-             bluetooth_manager.connect(devices[number]);
+        BluetoothDevice device;
+        if (parseAddress(arg, device.address)) {
+            device.name = arg;
+            ok = bluetooth_manager.connect(device);
+        } else {
+            ok = number >= 0 && number < (int)devices.size() && bluetooth_manager.connect(devices[number]);
+        }
     } else if (!strcmp(line, "disconnect")) {
         bluetooth_manager.disconnect();
     } else if (!strcmp(line, "reboot")) {

@@ -6,7 +6,7 @@
 #include "MusicPlayer.h"
 #include "PlaylistManager.h" 
 #include "BluetoothManager.h"
-#include "AudioProcessor.h"
+#include "AudioEngine.h"
 #include "InputManager.h"
 #include "DisplayManager.h"
 #include "AppState.h"
@@ -18,7 +18,7 @@
 MusicPlayer music_player;
 PlaylistManager playlist_manager(MUSIC_ROOT);
 BluetoothManager bluetooth_manager;
-AudioProcessor audio_processor;
+AudioEngine audio_engine;
 InputManager input_manager;
 DisplayManager display_manager;
 
@@ -28,6 +28,19 @@ int bt_menu_selected = 0;
 int bt_menu_offset = 0;
 int playlist_menu_selected = 0;
 int playlist_menu_offset = 0;
+
+// The faster the card, the better: big files need a lot of data. Slower
+// speeds are for cards or wiring that do not keep up.
+static bool mountCard() {
+    for (uint32_t hz : {SD_FREQUENCIES}) {
+        if (SD.begin(SD_CS_PIN, SPI, hz)) {
+            Serial.printf("SD card ready at %u MHz\n", hz / 1000000);
+            return true;
+        }
+        SD.end();
+    }
+    return false;
+}
 
 void setup() {
     Serial.begin(SERIAL_BAUD_RATE);
@@ -46,19 +59,20 @@ void setup() {
     display_manager.setMusicPlayer(&music_player);
     display_manager.setBluetoothManager(&bluetooth_manager);
     display_manager.setPlaylistManager(&playlist_manager);
-    display_manager.setAudioProcessor(&audio_processor);
     
-    if (!SD.begin(SD_CS_PIN)) {
+    if (!mountCard()) {
         Serial.println("SD card initialization failed!");
         return;
     }
-    Serial.println("SD card initialized successfully");
     
     if (!playlist_manager.scanForMP3Files() || playlist_manager.getTrackCount() == 0) {
         Serial.println("No MP3 files found on SD card!");
     }
     
+    if (!audio_engine.begin()) return;
+    music_player.initialize(&audio_engine, &playlist_manager);
     bluetooth_manager.setMusicPlayer(&music_player);
+    bluetooth_manager.setAudioEngine(&audio_engine);
     if (!bluetooth_manager.initialize("ESP32_MP3_Player")) {
         Serial.println("Failed to initialize Bluetooth");
         return;
@@ -74,8 +88,8 @@ void loop() {
     Maintenance::confirmWhenHealthy();
     SerialConsole::poll();
 
-    // Execute work requested by Bluetooth callbacks (connect, track end, AVRC)
-    bluetooth_manager.processEvents();
+    bluetooth_manager.update();
+    music_player.update();
 
     InputEvent event = input_manager.handleInputs();
 
@@ -256,19 +270,15 @@ void loop() {
     }
 
     // Check for Bluetooth connection event to trigger screen transition
-    if (bluetooth_manager.hasConnectionEvent()) {
-        if (current_screen == AppScreen::SCREEN_BLUETOOTH_SELECTION){
-            current_screen = AppScreen::SCREEN_NOW_PLAYING;
-        }
-        bluetooth_manager.consumeConnectionEvent();
+    if (bluetooth_manager.consumeConnectionEvent() &&
+        current_screen == AppScreen::SCREEN_BLUETOOTH_SELECTION) {
+        current_screen = AppScreen::SCREEN_NOW_PLAYING;
     }
 
-    // Poll for remote volume changes (from headphones/speaker)
-    if (bluetooth_manager.hasVolumeChanged()) {
-        bluetooth_manager.consumeVolumeChangeEvent();
-        // Display will automatically update with new volume on next update()
+    static uint32_t last_draw_ms = 0;
+    if (millis() - last_draw_ms >= DISPLAY_REFRESH_MS) {
+        last_draw_ms = millis();
+        display_manager.update(current_screen);
     }
-
-    display_manager.update(current_screen);
-    delay(100);
+    delay(5);
 }

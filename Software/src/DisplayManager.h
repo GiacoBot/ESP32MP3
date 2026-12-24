@@ -8,7 +8,6 @@
 #include "BluetoothManager.h"
 #include "PlaylistManager.h"
 #include "TextScroller.h"
-#include "AudioProcessor.h"
 
 class DisplayManager {
 public:
@@ -23,7 +22,6 @@ public:
     void setMusicPlayer(MusicPlayer* player);
     void setBluetoothManager(BluetoothManager* btManager);
     void setPlaylistManager(PlaylistManager* playlistManager);
-    void setAudioProcessor(AudioProcessor* audioProcessor);
 
     // --- Setters for UI State ---
     // These will be called from the main loop to update the UI state
@@ -35,7 +33,6 @@ private:
     MusicPlayer* music_player;
     BluetoothManager* bluetooth_manager;
     PlaylistManager* playlist_manager;
-    AudioProcessor* audio_processor;
 
     // --- Display & State ---
     U8G2_DISPLAY_TYPE u8g2;

@@ -2,186 +2,128 @@
 #define BLUETOOTHMANAGER_H
 
 #include <Arduino.h>
-#include <vector>
+#include <esp_a2dp_api.h>
+#include <esp_avrc_api.h>
+#include <esp_gap_bt_api.h>
+
 #include <atomic>
-#include "freertos/FreeRTOS.h"
-#include "freertos/queue.h"
-#include "freertos/semphr.h"
-#include "esp_gap_bt_api.h" // For GAP events and types
-#include "BluetoothA2DPSource.h"
+#include <vector>
 
-class MusicPlayer; // Forward declaration
+class AudioEngine;
+class MusicPlayer;
 
-// Represents a discovered Bluetooth device
+// A speaker or headphones found by the discovery
 struct BluetoothDevice {
     String name;
     esp_bd_addr_t address;
+    int rssi;
 };
 
-// Events posted from Bluetooth stack callbacks (BT task context) and
-// processed later in loop() context. BT callbacks run on a small task stack
-// (BtAppT, ~3KB) and must never do heavy work such as SD access or decoding
-// setup: they only enqueue one of these events.
-enum class BtEventType : uint8_t {
-    CONNECTED,
-    DISCONNECTED,
-    TRACK_FINISHED,
-    AVRC_COMMAND
-};
-
-struct BtEvent {
-    BtEventType type;
-    uint8_t key; // AVRC passthrough key (only for AVRC_COMMAND)
-};
-
-// Thin extension of the library's A2DP source. The application drives the
-// connection flow itself (user picks a device from a list), so we expose a
-// few controls over the library's internal state machine:
-//  - restartDiscovery(): lightweight re-scan. Calling start() again would
-//    re-run the full stack initialisation (blocks the BT task for 10s and
-//    leaks a timer).
-//  - stopDiscoveryNow(): always stops scanning, also in the short window in
-//    which the library is about to auto-restart an inquiry.
-//  - connectNow(): connects to a peer and records it as the library target.
-//  - disableLibraryReconnect(): the library's heart-beat otherwise retries
-//    esp_a2d_connect(peer_bd_addr) every 10s after any failed/closed
-//    connection, which made the UI bounce between "Connecting" and the list.
-//  - set_volume() override: the library calls set_volume() when the sink
-//    acknowledges an absolute-volume command, and the base implementation
-//    then sends a NEW command whenever the acked value differs from the
-//    current one. With several commands in flight (fast key presses) the
-//    values ping-pong forever, flooding the BT stack until the task watchdog
-//    resets the chip. Here set_volume() only updates the local state;
-//    commands are sent exclusively by sendVolume().
-class A2DPSource : public BluetoothA2DPSource {
-public:
-    void restartDiscovery() {
-        is_end = false; // allow the library to keep re-scanning
-        esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, 10, 0);
-    }
-    void stopDiscoveryNow() {
-        is_end = true;  // prevent the library from restarting the inquiry
-        esp_bt_gap_cancel_discovery();
-    }
-    bool connectNow(const esp_bd_addr_t addr) {
-        memcpy(peer_bd_addr, addr, ESP_BD_ADDR_LEN);
-        return connect_to(peer_bd_addr);
-    }
-    void disableLibraryReconnect() {
-        is_target_status_active = false;
-    }
-    void set_volume(uint8_t volume) override {
-        volume_value = volume > 0x7F ? 0x7F : volume;
-        volume_control()->set_volume(volume_value);
-        volume_control()->set_enabled(true);
-        is_volume_used = true;
-    }
-    void sendVolume(uint8_t volume) {
-        set_volume(volume);
-        if (is_connected()) {
-            esp_avrc_ct_send_set_absolute_volume_cmd(0, volume_value);
-        }
-    }
-};
-
+// Bluetooth audio source, directly on the Espressif stack.
+//
+// The stack calls us from its own task (BTC_TASK), the one that keeps the
+// connection alive: the callbacks only copy audio or put an event in a queue.
+// Everything else happens in loop(), inside update().
 class BluetoothManager {
 public:
     BluetoothManager();
 
-    // Must be called regularly from loop(): executes the work requested by
-    // the Bluetooth callbacks in a safe (large stack) context.
-    void processEvents();
-    
-    void setMusicPlayer(MusicPlayer* player);
-    bool initialize(const String& local_name = "ESP32_MP3_Player");
-    
+    void setMusicPlayer(MusicPlayer* player) { music_player = player; }
+    void setAudioEngine(AudioEngine* engine) { audio_engine = engine; }
+    bool initialize(const char* local_name);
+
+    // Call from loop()
+    void update();
+
     // --- Discovery ---
     void startDiscovery();
     void stopDiscovery();
-    bool isDiscovering() const;
-    // Thread-safe snapshot of the discovered devices (the list is filled
-    // from the Bluetooth task while the UI reads it from loop()).
+    bool isDiscovering() const { return scan_wanted; }
     std::vector<BluetoothDevice> getDiscoveredDevices() const;
     size_t getDiscoveredDeviceCount() const;
 
     // --- Connection ---
     bool connect(const BluetoothDevice& device);
     void disconnect();
-    bool isConnected() const;
-    bool isConnecting() const;
-    String getConnectedDeviceName() const;
-    String getConnectingDeviceName() const;
-    bool hasConnectionEvent() const;
-    void consumeConnectionEvent();
+    bool isConnected() const { return link == Link::CONNECTED; }
+    bool isConnecting() const { return link == Link::STOPPING_SCAN || link == Link::CONNECTING; }
+    bool isStreaming() const { return media == Media::STREAMING; }
+    const String& getPeerName() const { return peer.name; }
+    // True once after every new connection
+    bool consumeConnectionEvent();
 
-    // --- Volume Control ---
+    // --- Volume (0-127) ---
     void setVolume(uint8_t volume);
-    uint8_t getVolume() const;
-    void volumeUp(uint8_t step = 10);
-    void volumeDown(uint8_t step = 10);
-    bool hasVolumeChanged();
-    void consumeVolumeChangeEvent();
-
-    // --- Playback Position Tracking ---
-    void resetPlaybackPosition();       // Call when track changes
-    uint32_t getPlaybackSeconds() const; // Get elapsed playback time from PCM bytes sent
-
-    // --- Static Callbacks (for A2DP Library hooks) ---
-    // Callback for A2DP audio data
-    static int32_t audioDataCallback(uint8_t* data, int32_t len);
-    // Callback for A2DP connection state changes
-    static void connectionStateCallback(esp_a2d_connection_state_t state, void* ptr);
-    // Callback for AVRC commands (e.g., play, pause from remote)
-    static void avrcCommandCallback(uint8_t key, bool isReleased);
-    // Callback for when a device is discovered by the A2DP library
-    static bool ssid_callback(const char* ssid, esp_bd_addr_t address, int rssi);
-    // Callback for when the discovery process starts or stops
-    static void discovery_mode_callback(esp_bt_gap_discovery_state_t state);
+    uint8_t getVolume() const { return volume; }
+    void volumeUp(uint8_t step = 10) { setVolume(min(volume + step, 127)); }
+    void volumeDown(uint8_t step = 10) { setVolume(max(volume - step, 0)); }
+    // True if the volume is applied by the speaker itself
+    bool hasRemoteVolume() const { return remote_volume; }
 
 private:
-    static void postEvent(BtEventType type, uint8_t key = 0);
+    enum class Link : uint8_t { IDLE, STOPPING_SCAN, CONNECTING, CONNECTED };
+    enum class Media : uint8_t { STOPPED, CHECKING, STARTING, STREAMING };
 
-    A2DPSource a2dp_source;
-    // Connection request flow: connect() first stops the inquiry, then
-    // processEvents() opens the connection once scanning has really stopped
-    // (inquiry and paging compete for the radio and make connections fail).
-    volatile bool connect_pending; // read by the BT callback
-    uint32_t connect_requested_ms;
-    uint32_t connect_attempt_ms;  // 0 = no outgoing attempt in progress
-    uint32_t last_cancel_ms;
-    uint8_t connect_retries_left;  // automatic retries after a page timeout
-    void serviceConnection();
-    // Volume commands are coalesced and rate limited (see serviceVolume())
-    bool volume_send_pending;
-    uint32_t last_volume_send_ms;
-    void serviceVolume();
-    void abortConnection(const char* reason);
-    bool stack_started;                  // a2dp_source.start() already called
-    mutable SemaphoreHandle_t devices_mutex; // protects discovered_devices
-    QueueHandle_t event_queue;
-    std::atomic<bool> track_end_pending; // avoid flooding TRACK_FINISHED events
+    struct Event {
+        enum Type : uint8_t {
+            SCAN_STOPPED,
+            CONNECTION,     // value = esp_a2d_connection_state_t
+            AUDIO_STATE,    // value = esp_a2d_audio_state_t
+            MEDIA_ACK,      // value = esp_a2d_media_ctrl_t, ok
+            VOLUME_SUPPORT, // ok = the speaker has its own volume
+            REMOTE_VOLUME,  // value = 0-127
+            VOLUME_ACK,     // value = 0-127
+            BUTTON          // value = AVRCP key
+        };
+        Type type;
+        uint8_t value;
+        bool ok;
+        esp_bd_addr_t address;
+    };
+
+    static void onGap(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t* param);
+    static void onA2dp(esp_a2d_cb_event_t event, esp_a2d_cb_param_t* param);
+    static void onAvrcController(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t* param);
+    static void onAvrcTarget(esp_avrc_tg_cb_event_t event, esp_avrc_tg_cb_param_t* param);
+    static int32_t onAudioData(uint8_t* data, int32_t len);
+    static void post(Event::Type type, uint8_t value = 0, bool ok = true,
+                     const uint8_t* address = nullptr);
+
+    void addDevice(const esp_bt_gap_cb_param_t* param);
+    void handle(const Event& event);
+    void handleConnection(const Event& event);
+    void handleButton(uint8_t key);
+    void updateLink();
+    void updateMedia();
+    void updateVolume();
+    void openLink();
+    void linkLost(const char* reason);
+
+    static BluetoothManager* instance;
+
     MusicPlayer* music_player;
-    volatile bool connected;
-    volatile bool discovering;
-    volatile bool connecting;
-    BluetoothDevice connected_device;
-    BluetoothDevice connecting_device; // Temporarily store device info during connection attempt
-    volatile bool _connection_event_pending;
+    AudioEngine* audio_engine;
+    QueueHandle_t events;
+    mutable SemaphoreHandle_t devices_lock;
+    std::vector<BluetoothDevice> devices;
 
-    // --- Volume State ---
-    uint8_t _cached_volume;
-    uint8_t _last_polled_volume;
-    bool _volume_change_pending;
+    bool scan_wanted;
+    std::atomic<bool> scanning;   // the radio is really scanning
 
-    // --- Playback Position Tracking ---
-    // PCM frames (4 bytes each, 16-bit stereo) sent via A2DP. Written by the
-    // BT task, read by loop(): 32-bit atomic, ~27h before overflow.
-    std::atomic<uint32_t> pcm_frames_sent;
-    static const uint32_t SAMPLE_RATE = 44100;  // Standard A2DP sample rate
+    Link link;
+    uint32_t link_since_ms;
+    uint32_t scan_cancel_ms;
+    uint8_t retries_left;
+    BluetoothDevice peer;
+    bool connection_event;
 
-    std::vector<BluetoothDevice> discovered_devices;
-    
-    static BluetoothManager* instance; // For static callbacks
+    Media media;
+    uint32_t media_since_ms;
+
+    uint8_t volume;
+    bool remote_volume;
+    bool volume_dirty;            // to be sent to the speaker
+    uint32_t volume_sent_ms;
 };
 
-#endif // BLUETOOTHMANAGER_H
+#endif  // BLUETOOTHMANAGER_H
