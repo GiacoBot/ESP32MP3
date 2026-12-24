@@ -1,164 +1,120 @@
 #include "MusicPlayer.h"
-#include "PlaylistManager.h"
-#include "AudioProcessor.h"
-#include "BluetoothManager.h"
 
-// Global objects defined in main.cpp
-extern PlaylistManager playlist_manager;
-extern AudioProcessor audio_processor;
-extern BluetoothManager bluetooth_manager;
+#include "AudioEngine.h"
+#include "TrackLibrary.h"
 
-MusicPlayer::MusicPlayer() :
-    current_state(PlayerState::STOPPED),
-    current_track_index(-1),
-    current_track_name("None"),
-    is_busy(false) {
-}
+// Stop after this many broken files in a row: probably the card is missing
+static const int MAX_FAILURES = 5;
 
-void MusicPlayer::addStateChangeCallback(StateChangeCallback callback) {
-    state_callbacks.push_back(callback);
-}
-
-void MusicPlayer::addLogCallback(LogCallback callback) {
-    log_callbacks.push_back(callback);
+void MusicPlayer::update() {
+    for (;;) {
+        const AudioEngine::Event event = engine.poll();
+        switch (event.type) {
+            case AudioEngine::EventType::NONE:
+                return;
+            case AudioEngine::EventType::STARTED:
+                failures = 0;
+                if (queued_track >= 0 && event.id == queued_track) {
+                    current_track = queued_track;
+                    queued_track = -1;
+                }
+                Serial.printf("Playing %d: %s\n", event.id, library.path(event.id));
+                break;
+            case AudioEngine::EventType::NEED_NEXT:
+                skip_direction = 1;
+                if (event.measured_ms && !library.isDurationExact(event.id)) {
+                    library.setDuration(event.id, event.measured_ms);
+                }
+                enqueue(neighbour(event.id, 1));
+                break;
+            case AudioEngine::EventType::FAILED:
+                trackFailed(event.id);
+                break;
+        }
+    }
 }
 
 bool MusicPlayer::executeCommand(PlayerCommand cmd, int parameter) {
-    if (is_busy) return false; // Don't accept commands while busy
-
     switch (cmd) {
         case PlayerCommand::PLAY:
-            if (current_state == PlayerState::PAUSED) {
-                current_state = PlayerState::PLAYING;
-                logMessage("Resumed");
-                notifyStateChange();
-                return true;
-            } else if (current_track_index >= 0) {
-                current_state = PlayerState::PLAYING;
-                logMessage("Playing");
-                notifyStateChange();
-                return true;
-            }
-            return false;
-            
+            if (current_track < 0) return playTrack(0, 1);
+            if (state == PlayerState::STOPPED) return playTrack(current_track, 1);
+            if (!connected) return false;
+            setState(PlayerState::PLAYING);
+            return true;
         case PlayerCommand::PAUSE:
-            if (current_state == PlayerState::PLAYING) {
-                current_state = PlayerState::PAUSED;
-                logMessage("Paused");
-                notifyStateChange();
-                return true;
-            }
-            return false;
-            
+            if (state != PlayerState::PLAYING) return false;
+            setState(PlayerState::PAUSED);
+            return true;
         case PlayerCommand::STOP:
-            current_state = PlayerState::STOPPED;
-            logMessage("Stopped");
-            notifyStateChange();
+            engine.stop();
+            queued_track = -1;
+            setState(PlayerState::STOPPED);
             return true;
-            
         case PlayerCommand::NEXT_TRACK:
-            nextTrack();
-            return true;
-            
+            return playTrack(neighbour(current_track, 1), 1);
         case PlayerCommand::PREV_TRACK:
-            prevTrack();
-            return true;
-            
+            return playTrack(neighbour(current_track, -1), -1);
         case PlayerCommand::PLAY_TRACK:
-            if (parameter >= 0) {
-                return openTrack(parameter);
-            }
-            return false;
-            
-        case PlayerCommand::VOLUME_UP:
-            bluetooth_manager.volumeUp();
-            return true;
-        case PlayerCommand::VOLUME_DOWN:
-            bluetooth_manager.volumeDown();
-            return true;
+            return playTrack(parameter, 1);
     }
     return false;
 }
 
-void MusicPlayer::nextTrack() {
-    if (playlist_manager.getTrackCount() == 0) return;
-    
-    int next_index = (current_track_index + 1) % playlist_manager.getTrackCount();
-    openTrack(next_index);
+void MusicPlayer::setState(PlayerState new_state) {
+    state = new_state;
+    engine.setPaused(state != PlayerState::PLAYING);
 }
 
-void MusicPlayer::prevTrack() {
-    if (playlist_manager.getTrackCount() == 0) return;
-    
-    int prev_index = (current_track_index - 1 + playlist_manager.getTrackCount()) % playlist_manager.getTrackCount();
-    openTrack(prev_index);
+// The tracks form a ring. -1 if there are none.
+int MusicPlayer::neighbour(int index, int direction) const {
+    const int count = library.count();
+    if (count == 0) return -1;
+    if (index < 0) return direction > 0 ? 0 : count - 1;
+    return (index + direction + count) % count;
 }
 
-bool MusicPlayer::openTrack(int index) {
-    setBusy(true);
-
-    if (!playlist_manager.isValidIndex(index)) {
-        setBusy(false);
-        return false;
-    }
-
-    String track_path = playlist_manager.getTrackPath(index);
-    if (!audio_processor.openFile(track_path)) {
-        logMessage("Failed to open: " + track_path);
-        setBusy(false);
-        return false;
-    }
-
-    current_track_index = index;
-    current_track_name = playlist_manager.getTrackName(index);  // Cache nome
-    current_state = PlayerState::PLAYING;
-
-    logMessage("Playing: " + current_track_name);
-    notifyStateChange();
-
-    setBusy(false);
+bool MusicPlayer::playTrack(int index, int direction) {
+    if (!library.isValid(index)) return false;
+    skip_direction = direction;
+    queued_track = -1;
+    current_track = index;
+    engine.play(library.path(index), index);
+    setState(connected ? PlayerState::PLAYING : PlayerState::PAUSED);
     return true;
 }
 
-void MusicPlayer::notifyStateChange() {
-    String track_name = getCurrentTrackName();
-    for (auto& callback : state_callbacks) {
-        callback(current_state, current_track_index, track_name);
+void MusicPlayer::enqueue(int index) {
+    queued_track = index;
+    if (index >= 0) engine.enqueue(library.path(index), index);
+}
+
+void MusicPlayer::trackFailed(int index) {
+    if (++failures >= min(MAX_FAILURES, library.count())) {
+        Serial.println("Too many tracks cannot be played, stopping");
+        failures = 0;
+        executeCommand(PlayerCommand::STOP);
+        return;
     }
-}
-
-void MusicPlayer::logMessage(const String& message) {
-    for (auto& callback : log_callbacks) {
-        callback(message);
-    }
-}
-
-void MusicPlayer::notifyTrackFinished() {
-    if (is_busy) return;
-    logMessage("Track finished");
-    nextTrack();
-}
-
-void MusicPlayer::notifyConnectionStateChanged(bool connected) {
-    if (connected) {
-        logMessage("Bluetooth connected");
-        if (playlist_manager.getTrackCount() > 0 && current_track_index == -1) {
-            openTrack(0);
-        }else{
-            current_state = PlayerState::PLAYING;
-            notifyStateChange();
-        }
+    const int next = neighbour(index, skip_direction);
+    if (index == queued_track) {
+        // The current track is still playing: only change what comes after
+        enqueue(next);
     } else {
-        logMessage("Bluetooth disconnected");
-        current_state = PlayerState::STOPPED;
-        notifyStateChange();
+        playTrack(next, skip_direction);
     }
 }
 
-int MusicPlayer::getTrackCount() const {
-    return playlist_manager.getTrackCount();
+uint32_t MusicPlayer::getPositionMs() const {
+    return state == PlayerState::STOPPED ? 0 : engine.positionMs();
 }
 
-String MusicPlayer::getCurrentTrackName() const {
-    return current_track_name;  // Ritorna cache, nessuna lettura SD
+void MusicPlayer::onConnected() {
+    connected = true;
+    executeCommand(PlayerCommand::PLAY);
+}
+
+void MusicPlayer::onDisconnected() {
+    connected = false;
+    if (state == PlayerState::PLAYING) setState(PlayerState::PAUSED);
 }

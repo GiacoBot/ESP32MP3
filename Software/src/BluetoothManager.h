@@ -2,79 +2,134 @@
 #define BLUETOOTHMANAGER_H
 
 #include <Arduino.h>
+#include <esp_a2dp_api.h>
+#include <esp_avrc_api.h>
+#include <esp_gap_bt_api.h>
+
+#include <atomic>
 #include <vector>
-#include "esp_gap_bt_api.h" // For GAP events and types
-#include "BluetoothA2DPSource.h"
 
-class MusicPlayer; // Forward declaration
+#include "settings.h"
 
-// Represents a discovered Bluetooth device
+class AudioEngine;
+class MusicPlayer;
+
+// A speaker or headphones found by the discovery
 struct BluetoothDevice {
-    String name;
+    char name[64];  // the address, until the real name is known
+    bool named;
+    uint8_t name_requests;
     esp_bd_addr_t address;
+    int rssi;
 };
 
+// Bluetooth audio source, directly on the Espressif stack.
+//
+// The stack calls us from its own task (BTC_TASK), the one that keeps the
+// connection alive: the callbacks only copy audio or put an event in a queue.
+// Everything else happens in loop(), inside update().
 class BluetoothManager {
 public:
-    BluetoothManager();
-    
-    void setMusicPlayer(MusicPlayer* player);
-    bool initialize(const String& local_name = "ESP32_MP3_Player");
-    
+    BluetoothManager(AudioEngine& engine, MusicPlayer& player);
+    bool initialize(const char* local_name);
+
+    // Call from loop()
+    void update();
+
     // --- Discovery ---
     void startDiscovery();
     void stopDiscovery();
-    bool isDiscovering() const;
-    const std::vector<BluetoothDevice>& getDiscoveredDevices() const;
+    bool isDiscovering() const { return scan_wanted; }
+    std::vector<BluetoothDevice> getDiscoveredDevices() const;
+    size_t getDiscoveredDeviceCount() const;
 
     // --- Connection ---
     bool connect(const BluetoothDevice& device);
     void disconnect();
-    bool isConnected() const;
-    bool isConnecting() const;
-    String getConnectedDeviceName() const;
-    String getConnectingDeviceName() const;
-    bool hasConnectionEvent() const;
-    void consumeConnectionEvent();
+    bool isConnected() const { return link == Link::CONNECTED; }
+    bool isConnecting() const { return link == Link::STOPPING_SCAN || link == Link::CONNECTING; }
+    bool isStreaming() const { return media == Media::STREAMING; }
+    const char* getPeerName() const { return peer.name; }
+    // True once after every new connection
+    bool consumeConnectionEvent();
 
-    // --- Volume Control ---
+    // --- Volume (0-127) ---
     void setVolume(uint8_t volume);
-    uint8_t getVolume() const;
-    void volumeUp(uint8_t step = 10);
-    void volumeDown(uint8_t step = 10);
-    bool hasVolumeChanged();
-    void consumeVolumeChangeEvent();
-
-    // --- Static Callbacks (for A2DP Library hooks) ---
-    // Callback for A2DP audio data
-    static int32_t audioDataCallback(uint8_t* data, int32_t len);
-    // Callback for A2DP connection state changes
-    static void connectionStateCallback(esp_a2d_connection_state_t state, void* ptr);
-    // Callback for AVRC commands (e.g., play, pause from remote)
-    static void avrcCommandCallback(uint8_t key, bool isReleased);
-    // Callback for when a device is discovered by the A2DP library
-    static bool ssid_callback(const char* ssid, esp_bd_addr_t address, int rssi);
-    // Callback for when the discovery process starts or stops
-    static void discovery_mode_callback(esp_bt_gap_discovery_state_t state);
+    uint8_t getVolume() const { return volume; }
+    void volumeUp(uint8_t step = 10) { setVolume(min(volume + step, 127)); }
+    void volumeDown(uint8_t step = 10) { setVolume(max(volume - step, 0)); }
+    // True if the volume is applied by the speaker itself
+    bool hasRemoteVolume() const { return remote_volume; }
 
 private:
-    BluetoothA2DPSource a2dp_source;
-    MusicPlayer* music_player;
-    bool connected;
-    bool discovering;
-    bool connecting;
-    BluetoothDevice connected_device;
-    BluetoothDevice connecting_device; // Temporarily store device info during connection attempt
-    bool _connection_event_pending;
+    enum class Link : uint8_t { IDLE, STOPPING_SCAN, CONNECTING, CONNECTED };
+    enum class Media : uint8_t { STOPPED, CHECKING, STARTING, STREAMING };
 
-    // --- Volume State ---
-    uint8_t _cached_volume;
-    uint8_t _last_polled_volume;
-    bool _volume_change_pending;
+    struct Event {
+        enum Type : uint8_t {
+            SCAN_STOPPED,
+            NAME_RECEIVED,  // or not: the device did not answer
+            CONNECTION,     // value = esp_a2d_connection_state_t
+            AUDIO_STATE,    // value = esp_a2d_audio_state_t
+            MEDIA_ACK,      // value = esp_a2d_media_ctrl_t, ok
+            VOLUME_SUPPORT, // ok = the speaker has its own volume
+            REMOTE_VOLUME,  // value = 0-127
+            VOLUME_ACK,     // value = 0-127
+            BUTTON          // value = AVRCP key
+        };
+        Type type;
+        uint8_t value;
+        bool ok;
+        esp_bd_addr_t address;
+    };
 
-    std::vector<BluetoothDevice> discovered_devices;
-    
-    static BluetoothManager* instance; // For static callbacks
+    static void onGap(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t* param);
+    static void onA2dp(esp_a2d_cb_event_t event, esp_a2d_cb_param_t* param);
+    static void onAvrcController(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t* param);
+    static void onAvrcTarget(esp_avrc_tg_cb_event_t event, esp_avrc_tg_cb_param_t* param);
+    static int32_t onAudioData(uint8_t* data, int32_t len);
+    static void post(Event::Type type, uint8_t value = 0, bool ok = true,
+                     const uint8_t* address = nullptr);
+
+    void addDevice(const esp_bt_gap_cb_param_t* param);
+    void setDeviceName(const uint8_t* address, const char* name);
+    void continueDiscovery();
+    void handle(const Event& event);
+    void handleConnection(const Event& event);
+    void handleButton(uint8_t key);
+    void updateLink();
+    void updateMedia();
+    void updateVolume();
+    void openLink();
+    void linkLost(const char* reason);
+
+    static BluetoothManager* instance;
+
+    AudioEngine& audio_engine;
+    MusicPlayer& music_player;
+    QueueHandle_t events = nullptr;
+    mutable SemaphoreHandle_t devices_lock = nullptr;
+    std::vector<BluetoothDevice> devices;
+
+    bool scan_wanted = false;
+    std::atomic<bool> scanning{false};  // the radio is really scanning
+    bool asking_name = false;
+    uint32_t asking_since_ms = 0;
+
+    Link link = Link::IDLE;
+    uint32_t link_since_ms = 0;
+    uint32_t scan_cancel_ms = 0;
+    uint8_t retries_left = 0;
+    BluetoothDevice peer = {};
+    bool connection_event = false;
+
+    Media media = Media::STOPPED;
+    uint32_t media_since_ms = 0;
+
+    uint8_t volume = DEFAULT_VOLUME;
+    bool remote_volume = false;
+    bool volume_dirty = true;  // to be sent to the speaker
+    uint32_t volume_sent_ms = 0;
 };
 
-#endif // BLUETOOTHMANAGER_H
+#endif  // BLUETOOTHMANAGER_H

@@ -20,6 +20,22 @@
 #define SHOW_SPLASH_SCREEN true // Set to false to disable splash screen
 #define SPLASH_SCREEN_DURATION 1500 // Milliseconds to display splash screen
 
+// --- Bluetooth ---
+#define BLUETOOTH_NAME "ESP32_MP3_Player"
+#define DEFAULT_VOLUME 64 // 0-127
+#define VOLUME_STEP 8
+
+// --- Audio ---
+#define AUDIO_BUFFER_FRAMES 131072        // 3 seconds, 512 KB of PSRAM. Must be a power of two
+#define AUDIO_BUFFER_FRAMES_NO_PSRAM 8192 // 0.2 seconds, on boards without PSRAM
+#define AUDIO_PREBUFFER_MS 150            // Music needed in the buffer before starting to play
+#define AUDIO_INPUT_BUFFER_SIZE 8192      // Bytes read from the SD card at a time
+#define AUDIO_TASK_STACK 8192
+#define AUDIO_TASK_PRIORITY 5             // Above loop(), below the Bluetooth stack
+
+// --- Display ---
+#define DISPLAY_REFRESH_MS 50 // Also the speed limit of the scrolling texts
+
 // --- Menu Settings ---
 #define MENU_SCROLL_DELAY 500 // Milliseconds to wait before starting to scroll long text
 #define MENU_SCROLL_SPEED 75 // Milliseconds per pixel shift for scrolling text
@@ -61,12 +77,6 @@ const unsigned char splash_screen_logo[] PROGMEM = {
 // =================================================================================
 #if defined(DEV_BOARD_REV_1_0)
 
-// Target Bluetooth device name
-#define TARGET_DEVICE_NAME "Lenovo LP40"
-
-// Music root directory on SD card
-#define MUSIC_ROOT "/"
-
 // --- SPI BUS ---
 #define SPI_MISO 26
 #define SPI_MOSI 33
@@ -74,6 +84,7 @@ const unsigned char splash_screen_logo[] PROGMEM = {
 
 // --- SD Card ---
 #define SD_CS_PIN 22
+#define SD_FREQUENCIES 20000000, 16000000, 10000000, 4000000 // Tried in this order
 
 // --- OLED Display ---
 #define OLED_DC    27
@@ -98,9 +109,9 @@ const unsigned char splash_screen_logo[] PROGMEM = {
 #define BTN_LEFT  4
 #define BTN_RIGHT 15
 #define BTN_ENTER 2
-#define DEBOUNCE_DELAY 50 // in milliseconds
-#define LONG_PRESS_DURATION 500 // ms to trigger a long press
-#define LONG_PRESS_REPEAT_DELAY 150 // ms between repeat events during long press
+#define DEBOUNCE_DELAY 30 // in milliseconds
+#define LONG_PRESS_DURATION 500 // ms before a held button starts to repeat
+#define LONG_PRESS_REPEAT_DELAY 100 // ms between repetitions
 
 #endif // DEV_BOARD_REV_1_0
 

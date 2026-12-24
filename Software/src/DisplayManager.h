@@ -2,77 +2,62 @@
 #define DISPLAY_MANAGER_H
 
 #include <U8g2lib.h>
-#include "settings.h"
-#include "AppState.h"
-#include "MusicPlayer.h"
-#include "BluetoothManager.h"
-#include "PlaylistManager.h"
 
+#include <functional>
+
+#include "MusicPlayer.h"
+#include "TextScroller.h"
+#include "settings.h"
+
+// What a list remembers between two frames
+struct ListState {
+    int selected = 0;
+    int first_visible = 0;
+    int scrolled_item = -1;  // item the scroller refers to
+    TextScroller scroller;
+};
+
+struct NowPlaying {
+    PlayerState state;
+    int track;  // -1 = none
+    int count;
+    const char* title;
+    const char* artist;
+    const char* album;
+    uint32_t position_s;
+    uint32_t duration_s;  // 0 = unknown
+    bool connected;
+};
+
+// Draws the screens on the OLED. Every function draws a whole frame.
 class DisplayManager {
 public:
     DisplayManager();
     bool initialize();
 
-    // --- Core Update Method ---
-    // This is now the main entry point for drawing, dispatched by the main loop.
-    void update(AppScreen current_screen);
+    void drawSplash();
+    void drawLoading(int done, int total);
+    // Shows empty_text, which can have two lines, when count is 0
+    void drawList(const char* header, ListState& list, int count,
+                  const std::function<const char*(int)>& text, const char* empty_text);
+    void drawPrompt(const char* header, const char* line, const char* name, const char* button);
+    void drawNowPlaying(const NowPlaying& view);
+    void drawVolume(int percent);
 
-    // --- Setters for Managers ---
-    void setMusicPlayer(MusicPlayer* player);
-    void setBluetoothManager(BluetoothManager* btManager);
-    void setPlaylistManager(PlaylistManager* playlistManager);
-
-    // --- Setters for UI State ---
-    // These will be called from the main loop to update the UI state
-    void setBluetoothMenuState(int selected_index, int scroll_offset);
-    void setPlaylistMenuState(int selected_index, int scroll_offset);
+    // Prints the last frame as a PBM image (serial console)
+    void dump(Print& out);
 
 private:
-    // --- Managers ---
-    MusicPlayer* music_player;
-    BluetoothManager* bluetooth_manager;
-    PlaylistManager* playlist_manager;
+    void begin(const char* header);
+    void drawCentered(int y, const char* text);
+    void drawScrolling(int x, int y, const char* text, TextScroller& scroller);
+    void drawBar(int x, int y, int width, int height, float level);
 
-    // --- Display & State ---
     U8G2_DISPLAY_TYPE u8g2;
-    bool is_initialized;
-
-    // --- UI State Variables ---
-    int bt_menu_selected_index;
-    int bt_menu_scroll_offset;
-    int playlist_menu_selected_index;
-    int playlist_menu_scroll_offset;
-
-    // Internal state for tracking scroll direction
-    int prev_bt_menu_selected_index;
-    int prev_playlist_menu_selected_index;
-
-    // Internal state for horizontal text scrolling
-    unsigned long bt_last_selection_time;
-    unsigned long bt_last_scroll_time;
-    int bt_text_scroll_offset_pixels;
-    unsigned long playlist_last_selection_time;
-    unsigned long playlist_last_scroll_time;
-    int playlist_text_scroll_offset_pixels;
-
-    // Track name cache for playlist menu
-    static const int PLAYLIST_VISIBLE_ITEMS = 4;
-    String playlist_cached_names[PLAYLIST_VISIBLE_ITEMS];
-    int playlist_cache_start_index;  // -1 = cache invalid
-
-    // --- Drawing Methods ---
-    void drawBluetoothMenu();
-    void drawPlaylistMenu();
-    void drawNowPlayingScreen();
-    void drawVolumeScreen();
-
-    // --- Cache Methods ---
-    void updatePlaylistCache(int start_index);
-
-    // --- "Now Playing" screen state tracking ---
-    String last_displayed_track;
-    bool last_bt_status;
-    PlayerState last_player_state;
+    int now_playing_track = -1;
+    TextScroller title_scroller;
+    TextScroller artist_scroller;
+    TextScroller album_scroller;
 };
 
-#endif // DISPLAY_MANAGER_H
+#endif  // DISPLAY_MANAGER_H
