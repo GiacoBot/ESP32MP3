@@ -150,7 +150,6 @@ private:
     uint8_t volume = DEFAULT_VOLUME;
     bool remote_volume = false;
     bool volume_dirty = true;  // to be sent to the speaker
-    bool volume_nudge = false;  // to be changed once, now that the audio has started
     uint32_t volume_sent_ms = 0;
 };
 

@@ -281,7 +281,6 @@ void BluetoothManager::handle(const Event& e) {
             if (link != Link::CONNECTED) break;
             media = e.value == ESP_A2D_AUDIO_STATE_STARTED ? Media::STREAMING : Media::STOPPED;
             media_since_ms = millis();
-            volume_nudge = isStreaming();
             Serial.printf("Bluetooth audio %s\n", isStreaming() ? "started" : "stopped");
             break;
         case Event::MEDIA_ACK:
@@ -544,17 +543,6 @@ void BluetoothManager::setVolume(uint8_t value) {
 void BluetoothManager::updateVolume() {
     // Quick presses become a single command
     if (remote_volume && millis() - volume_sent_ms < VOLUME_INTERVAL_MS) return;
-    if (volume_nudge && remote_volume) {
-        // Some headphones (Lenovo LP40) ignore the volume received while they
-        // connect, and stay silent until it changes with the audio running.
-        // One step down and back is too short to be heard.
-        volume_nudge = false;
-        volume_dirty = true;
-        if (volume >= VOLUME_STEP) {
-            sendVolume(volume - VOLUME_STEP);
-            return;
-        }
-    }
     if (!volume_dirty) return;
     volume_dirty = false;
     if (remote_volume) sendVolume(volume);
