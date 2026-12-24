@@ -69,6 +69,14 @@ bool BluetoothManager::initialize(const char* local_name) {
         !check(esp_avrc_tg_init(), "remote target init")) {
         return false;
     }
+    // The stack drops the buttons that are not declared here
+    esp_avrc_psth_bit_mask_t buttons = {};
+    for (const auto key : {ESP_AVRC_PT_CMD_PLAY, ESP_AVRC_PT_CMD_PAUSE, ESP_AVRC_PT_CMD_STOP,
+                           ESP_AVRC_PT_CMD_FORWARD, ESP_AVRC_PT_CMD_BACKWARD, ESP_AVRC_PT_CMD_VOL_UP,
+                           ESP_AVRC_PT_CMD_VOL_DOWN}) {
+        esp_avrc_psth_bit_mask_operation(ESP_AVRC_BIT_MASK_OP_SET, &buttons, key);
+    }
+    check(esp_avrc_tg_set_psth_cmd_filter(ESP_AVRC_PSTH_FILTER_SUPPORTED_CMD, &buttons), "remote buttons");
 
     esp_a2d_register_callback(onA2dp);
     esp_a2d_source_register_data_callback(onAudioData);
