@@ -5,6 +5,7 @@
 
 // Mounts the card, or the one inserted in its place
 bool mountSdCard();
+uint32_t sdCardMHz();
 
 // File on the SD card. Goes straight to the file system: the Arduino File
 // class adds a small buffer that splits every read into tiny pieces.

@@ -17,6 +17,7 @@ public:
     // Size of the output buffer passed to decode()
     static const int MAX_BLOCK_FRAMES = 2048;
     static const int MAX_CHANNELS = 2;
+    static const uint32_t MAX_SAMPLE_RATE = 96000;  // more is too heavy for the ESP32
 
     virtual ~Decoder() {}
 

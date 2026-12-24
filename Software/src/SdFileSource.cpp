@@ -11,13 +11,18 @@
 
 static const char MOUNT_POINT[] = "/sd";
 
+static uint32_t card_mhz = 0;
+
+uint32_t sdCardMHz() { return card_mhz; }
+
 // The faster the better: large files need a lot of data. The lower speeds are
 // for cards or wiring that do not keep up.
 bool mountSdCard() {
     for (const uint32_t hz : {SD_FREQUENCIES}) {
         SD.end();
         if (SD.begin(SD_CS_PIN, SPI, hz, MOUNT_POINT)) {
-            Serial.printf("SD card ready at %u MHz\n", hz / 1000000);
+            card_mhz = hz / 1000000;
+            Serial.printf("SD card ready at %u MHz\n", card_mhz);
             return true;
         }
     }

@@ -33,7 +33,7 @@ bool WavDecoder::open(InputBuffer& in) {
         if (is_data) {
             if (file_channels_ < 1 || file_channels_ > 8 || bytes_per_sample_ < 1 ||
                 bytes_per_sample_ > 4 || block_align != file_channels_ * bytes_per_sample_ ||
-                format_.sample_rate == 0) {
+                format_.sample_rate == 0 || format_.sample_rate > MAX_SAMPLE_RATE) {
                 return false;
             }
             // Recorders that were interrupted leave a wrong size here

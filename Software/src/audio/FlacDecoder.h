@@ -23,6 +23,7 @@ private:
 
     bool decodeFrame();
     bool decodeSubframe(int32_t* out, int count, int bps);
+    int decodeRice(int32_t* out, int i, int end, int k);
     bool decodeResidual(int32_t* out, int count, int order);
 
     InputBuffer* in_ = nullptr;

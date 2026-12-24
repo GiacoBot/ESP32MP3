@@ -127,13 +127,16 @@ bool FlacDecoder::open(InputBuffer& in) {
         if (!in.skip(size)) return false;
     }
     if (max_block < 16 || max_block > MAX_BLOCK_SIZE || format_.channels > MAX_CHANNELS ||
-        format_.sample_rate == 0 || stream_bps_ > 24) {
+        format_.sample_rate == 0 || format_.sample_rate > MAX_SAMPLE_RATE || stream_bps_ > 24) {
         return false;
     }
     if (max_block > capacity_) {
+        // The usual blocks of 4096 samples fit in the fast memory
+        for (int c = 0; c < 2; c++) audioFree(samples_[c]);
         for (int c = 0; c < 2; c++) {
-            audioFree(samples_[c]);
-            samples_[c] = (int32_t*)audioMallocLarge(max_block * sizeof(int32_t));
+            const size_t size = max_block * sizeof(int32_t);
+            samples_[c] = (int32_t*)(max_block <= 4608 ? audioMallocFast(size) : nullptr);
+            if (!samples_[c]) samples_[c] = (int32_t*)audioMallocLarge(size);
         }
         capacity_ = samples_[0] && samples_[1] ? max_block : 0;
     }
@@ -290,6 +293,42 @@ bool FlacDecoder::decodeSubframe(int32_t* out, int count, int bps) {
     return !overrun_;
 }
 
+// Values coded as: quotient in unary, then k bits. Nearly all the work of the
+// decoder is here, so the common case, a value that fits in the cache, works
+// on local variables.
+int FlacDecoder::decodeRice(int32_t* out, int i, int end, int k) {
+    while (i < end && !overrun_) {
+        uint32_t cache = cache_;
+        int left = cache_bits_;
+        const uint8_t* p = p_;
+        const uint8_t* const data_end = p_end_;
+        while (i < end && data_end - p >= 4) {
+            while (left <= 24) {
+                cache |= (uint32_t)*p++ << (24 - left);
+                left += 8;
+            }
+            if (cache == 0) break;
+            const int zeros = __builtin_clz(cache);
+            if (zeros + 1 + k > left) break;
+            cache = cache << zeros << 1;
+            uint32_t v = zeros << k;
+            if (k) v |= cache >> (32 - k);
+            cache <<= k;
+            left -= zeros + 1 + k;
+            out[i++] = (int32_t)(v >> 1) ^ -(int32_t)(v & 1);
+        }
+        cache_ = cache;
+        cache_bits_ = left;
+        p_ = p;
+        if (i < end) {
+            uint32_t v = unary() << k;
+            v |= bits(k);
+            out[i++] = (int32_t)(v >> 1) ^ -(int32_t)(v & 1);
+        }
+    }
+    return i;
+}
+
 bool FlacDecoder::decodeResidual(int32_t* out, int count, int order) {
     const int method = bits(2);
     if (method > 1) return false;
@@ -306,11 +345,7 @@ bool FlacDecoder::decodeResidual(int32_t* out, int count, int order) {
             const int raw = bits(5);
             for (; i < end; i++) out[i] = signedBits(raw);
         } else {
-            for (; i < end; i++) {
-                uint32_t v = unary() << k;
-                if (k) v |= bits(k);
-                out[i] = (int32_t)(v >> 1) ^ -(int32_t)(v & 1);
-            }
+            i = decodeRice(out, i, end, k);
         }
         if (overrun_) return false;
     }

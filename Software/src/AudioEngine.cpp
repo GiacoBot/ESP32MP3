@@ -147,6 +147,7 @@ void AudioEngine::taskEntry(void* self) { static_cast<AudioEngine*>(self)->task(
 
 void AudioEngine::task() {
     static Request request;
+    uint32_t last_pause_ms = millis();
     for (;;) {
         xSemaphoreTake(request_lock_, portMAX_DELAY);
         request.type = request_.type;
@@ -160,8 +161,12 @@ void AudioEngine::task() {
             if (!pushBlock()) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
         } else if (track_open_) {
             decodeBlock();
-            // Let loop() run too while there is plenty of music ready
-            if (buffered() > RELAXED_FRAMES) vTaskDelay(1);
+            // loop() has a lower priority. Let it run after every block when
+            // there is plenty of music ready, and from time to time anyway.
+            if (buffered() > RELAXED_FRAMES || millis() - last_pause_ms > 20) {
+                vTaskDelay(2);
+                last_pause_ms = millis();
+            }
         } else {
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         }

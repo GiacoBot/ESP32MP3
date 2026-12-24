@@ -57,6 +57,8 @@ void printStatus() {
                   music_player.getPositionMs() / 1000.0, library.durationMs(track) / 1000.0, library.title(track),
                   library.artist(track));
     const uint32_t sd_ms = SdFileSource::totalUs() / 1000;
+    Serial.printf("card used=%u of %u MB, %u MHz\n", (unsigned)(SD.usedBytes() >> 20), (unsigned)(SD.totalBytes() >> 20),
+                  sdCardMHz());
     Serial.printf("audio rate=%u cpu=%u%% card=%u%% buffer=%ums lowest=%ums underruns=%u | sd %u KB at %u KB/s\n",
                   audio.sample_rate, audio.cpu_percent, audio.card_percent, audio.buffered_ms, audio.min_buffer_ms,
                   audio.underruns, SdFileSource::totalKBytes(),
