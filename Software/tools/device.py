@@ -8,6 +8,7 @@
     device.py screen            # what the display shows
     device.py put tone.flac     # test file, then: cmd "test play tone.flac"
     device.py install .pio/build/recovery     # first installation, needs ENTER
+    device.py merge .pio/build/esp32dev player.bin   # one file for a release
 
 Needs pyserial, already included in PlatformIO's own Python.
 """
@@ -67,7 +68,7 @@ def lines(s, seconds):
         pending += s.read(max(1, s.in_waiting))
         while b"\n" in pending:
             line, pending = pending.split(b"\n", 1)
-            yield line.decode("utf-8", "replace").strip()
+            yield line.decode("utf-8", "replace").strip("\0 \r\t")  # \0: noise of the speed change
 
 
 def wait_for(s, prefix, seconds):
@@ -198,13 +199,11 @@ def boot_mode(s):
     return match[1].decode() if match else "no answer"
 
 
-def install(port, build_dir, packages, wait):
-    """Write bootloader, partitions and firmware through the ROM loader.
+FLASH_OPTIONS = ["--flash_mode", "dio", "--flash_freq", "80m", "--flash_size", "8MB"]
 
-    On Rev 1.0 GPIO2 has a pull-up, so the chip enters the real download mode
-    only while ENTER is held. Without it the ROM starts in UART_BOOT: esptool
-    connects anyway, but the flash is not reachable and every write is lost.
-    """
+
+def flash_images(build_dir, packages):
+    """Address and file of everything a new board needs."""
     images = ["0x1000", os.path.join(build_dir, "bootloader.bin"),
               "0x8000", os.path.join(build_dir, "partitions.bin"),
               "0xe000", os.path.join(packages, "framework-arduinoespressif32", "tools",
@@ -213,7 +212,28 @@ def install(port, build_dir, packages, wait):
     for path in images[1::2]:
         if not os.path.isfile(path):
             raise DeviceError(f"missing {path}")
+    return images
 
+
+def merge(build_dir, packages, output):
+    """Join everything in one file, to be written at address 0 with any tool.
+
+    It also covers the area of the settings: last song and paired speakers are forgotten.
+    """
+    images = flash_images(build_dir, packages)
+    if subprocess.run([sys.executable, os.path.join(packages, "tool-esptoolpy", "esptool.py"),
+                       "--chip", "esp32", "merge_bin", "-o", output] + FLASH_OPTIONS + images).returncode:
+        raise DeviceError("merge failed")
+
+
+def install(port, build_dir, packages, wait):
+    """Write bootloader, partitions and firmware through the ROM loader.
+
+    On Rev 1.0 GPIO2 has a pull-up, so the chip enters the real download mode
+    only while ENTER is held. Without it the ROM starts in UART_BOOT: esptool
+    connects anyway, but the flash is not reachable and every write is lost.
+    """
+    images = flash_images(build_dir, packages)
     print("Hold ENTER on the board...", flush=True)
     with open_port(port) as s:
         end = time.monotonic() + wait
@@ -228,9 +248,7 @@ def install(port, build_dir, packages, wait):
     probe = subprocess.run(esptool + ["--no-stub", "flash_id"], capture_output=True, text=True)
     if "Detected flash size: 8MB" not in probe.stdout:
         raise DeviceError("flash not reachable, nothing written:\n" + probe.stdout[-600:])
-    written = subprocess.run(esptool + ["--baud", "460800", "write_flash", "-z",
-                                        "--flash_mode", "dio", "--flash_freq", "80m",
-                                        "--flash_size", "8MB"] + images)
+    written = subprocess.run(esptool + ["--baud", "460800", "write_flash", "-z"] + FLASH_OPTIONS + images)
     if written.returncode:
         raise DeviceError("writing failed: run install again")
     with open_port(port) as s:
@@ -269,9 +287,16 @@ def main():
     p.add_argument("build_dir")
     p.add_argument("--packages", default=os.path.expanduser("~/.platformio/packages"))
     p.add_argument("--wait", type=float, default=120, help="seconds to wait for ENTER")
+    p = sub.add_parser("merge")
+    p.add_argument("build_dir")
+    p.add_argument("output")
+    p.add_argument("--packages", default=os.path.expanduser("~/.platformio/packages"))
     args = parser.parse_args()
 
     try:
+        if args.action == "merge":
+            merge(args.build_dir, args.packages, args.output)
+            return 0
         if args.action == "install":
             install(args.port or find_port(), args.build_dir, args.packages, args.wait)
             return 0

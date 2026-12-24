@@ -3,20 +3,8 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "PcFile.h"
 #include "audio/Decoder.h"
-
-struct PcFile : ByteSource {
-    FILE* f;
-    uint32_t length = 0;
-    explicit PcFile(const char* path) : f(fopen(path, "rb")) {
-        if (!f) return;
-        fseek(f, 0, SEEK_END);
-        length = ftell(f);
-    }
-    int read(void* dst, size_t len) override { return fread(dst, 1, len, f); }
-    bool seek(uint32_t pos) override { return fseek(f, pos, SEEK_SET) == 0; }
-    uint32_t size() const override { return length; }
-};
 
 int main(int argc, char** argv) {
     PcFile file(argv[1]);

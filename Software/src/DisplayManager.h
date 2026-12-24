@@ -19,14 +19,19 @@ struct ListState {
 
 struct NowPlaying {
     PlayerState state;
-    int track;  // -1 = none
-    int count;
+    const char* header;
+    bool only_header;  // no icons and place in the queue: they would cut it
+    int position;      // in the queue
+    int count;         // 0 = no music
+    int track;         // the scrolling texts start again when it changes
     const char* title;
     const char* artist;
     const char* album;
     uint32_t position_s;
     uint32_t duration_s;  // 0 = unknown
-    bool connected;
+    bool shuffled;
+    bool favorite;
+    int volume;  // percent, instead of the progress bar. -1 = not shown
 };
 
 // Draws the screens on the OLED. Every function draws a whole frame.
@@ -37,12 +42,17 @@ public:
 
     void drawSplash();
     void drawLoading(int done, int total);
-    // Shows empty_text, which can have two lines, when count is 0
+    // Shows empty_text, which can have two lines, when count is 0. A small
+    // arrow marks the item number `playing`, -1 = none.
     void drawList(const char* header, ListState& list, int count,
-                  const std::function<const char*(int)>& text, const char* empty_text);
+                  const std::function<const char*(int)>& text, const char* empty_text, int playing = -1);
     void drawPrompt(const char* header, const char* line, const char* name, const char* button);
     void drawNowPlaying(const NowPlaying& view);
-    void drawVolume(int percent);
+
+    // Call at every refresh: full brightness comes back at once, while the
+    // light goes down little by little
+    void setDimmed(bool dimmed);
+    int getBrightness() const { return brightness; }
 
     // Prints the last frame as a PBM image (serial console)
     void dump(Print& out);
@@ -52,8 +62,10 @@ private:
     void drawCentered(int y, const char* text);
     void drawScrolling(int x, int y, const char* text, TextScroller& scroller);
     void drawBar(int x, int y, int width, int height, float level);
+    void drawHeader(const char* text, int right);
 
     U8G2_DISPLAY_TYPE u8g2;
+    int brightness = 0;
     int now_playing_track = -1;
     TextScroller title_scroller;
     TextScroller artist_scroller;

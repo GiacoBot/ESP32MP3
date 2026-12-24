@@ -4,10 +4,12 @@
 // =================================================================================
 // HARDWARE CONFIGURATION
 // =================================================================================
-// Define here your board version
-// Uncomment only one of the following lines to select the hardware configuration
-#define DEV_BOARD_REV_1_0
+// The board is chosen by the PlatformIO environment, see platformio.ini. Without
+// a choice it is Rev 1.0. For other boards uncomment the following line.
 // #define CUSTOM_BOARD
+#if !defined(DEV_BOARD_REV_1_1) && !defined(CUSTOM_BOARD)
+#define DEV_BOARD_REV_1_0
+#endif
 
 
 // =================================================================================
@@ -24,6 +26,10 @@
 #define BLUETOOTH_NAME "ESP32_MP3_Player"
 #define DEFAULT_VOLUME 64 // 0-127
 #define VOLUME_STEP 8
+#define RECONNECT_INTERVAL_MS 15000 // Pause between two calls to the last speaker used
+
+// --- Last song ---
+#define SAVE_DELAY_MS 5000 // How long a song must play before being remembered
 
 // --- Audio ---
 #define AUDIO_BUFFER_FRAMES 131072        // 3 seconds, 512 KB of PSRAM. Must be a power of two
@@ -35,6 +41,12 @@
 
 // --- Display ---
 #define DISPLAY_REFRESH_MS 50 // Also the speed limit of the scrolling texts
+#define DISPLAY_BRIGHTNESS 207        // 0-255
+#define DISPLAY_DIM_BRIGHTNESS 1      // When no button has been pressed for a while
+#define DISPLAY_DIM_AFTER_MS 30000
+#define DISPLAY_FADE_STEP 15          // Change of brightness at every refresh while dimming
+#define VOLUME_BAR_MS 1500            // How long the volume is shown after a change
+#define HINT_INTERVAL_MS 3000         // Status and "Hold ENTER" alternate when the music is stopped
 
 // --- Menu Settings ---
 #define MENU_SCROLL_DELAY 500 // Milliseconds to wait before starting to scroll long text
@@ -73,9 +85,9 @@ const unsigned char splash_screen_logo[] PROGMEM = {
 
 
 // =================================================================================
-// DEV BOARD V1.0 CONFIGURATION
+// DEV BOARD REV 1.0 AND REV 1.1 CONFIGURATION
 // =================================================================================
-#if defined(DEV_BOARD_REV_1_0)
+#if defined(DEV_BOARD_REV_1_0) || defined(DEV_BOARD_REV_1_1)
 
 // --- SPI BUS ---
 #define SPI_MISO 26
@@ -105,15 +117,21 @@ const unsigned char splash_screen_logo[] PROGMEM = {
 
 // --- Input Buttons ---
 #define BTN_UP    13
+#define BTN_RIGHT 15
+#if defined(DEV_BOARD_REV_1_1) // From the schematic, never tried on a real board
+#define BTN_DOWN  5
+#define BTN_LEFT  17
+#define BTN_ENTER 4
+#else
 #define BTN_DOWN  17
 #define BTN_LEFT  4
-#define BTN_RIGHT 15
 #define BTN_ENTER 2
+#endif
 #define DEBOUNCE_DELAY 30 // in milliseconds
-#define LONG_PRESS_DURATION 500 // ms before a held button starts to repeat
+#define LONG_PRESS_DURATION 500 // ms before a held button repeats, or does its second action
 #define LONG_PRESS_REPEAT_DELAY 100 // ms between repetitions
 
-#endif // DEV_BOARD_REV_1_0
+#endif // DEV_BOARD_REV_1_0 || DEV_BOARD_REV_1_1
 
 // =================================================================================
 // CUSTOM BOARD CONFIGURATION (Example)
