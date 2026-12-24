@@ -96,7 +96,8 @@ void printInfo() {
 // (send again). store() returns false to give up.
 bool receiveChunks(size_t size, const std::function<bool(uint8_t*, size_t)>& store) {
     static uint8_t chunk[CHUNK_SIZE + 4];
-    Serial.printf("OK SEND %u\n", (unsigned)CHUNK_SIZE);
+    // The empty line closes the noise of the speed change
+    Serial.printf("\nOK SEND %u\n", (unsigned)CHUNK_SIZE);
 
     size_t received = 0;
     int retries = 0;

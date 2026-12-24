@@ -67,7 +67,7 @@ def lines(s, seconds):
         pending += s.read(max(1, s.in_waiting))
         while b"\n" in pending:
             line, pending = pending.split(b"\n", 1)
-            yield line.decode("utf-8", "replace").strip()
+            yield line.decode("utf-8", "replace").strip("\0 \r\t")  # \0: noise of the speed change
 
 
 def wait_for(s, prefix, seconds):
