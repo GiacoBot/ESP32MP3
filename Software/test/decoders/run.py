@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Compares the decoders of the firmware with ffmpeg, on a PC.
+"""Compares the decoders and the tag reader of the firmware with ffmpeg, on a PC.
 
 Builds src/audio with the address sanitizer, creates test files in every
-format and checks the samples. Needs ffmpeg and clang or gcc:
+format and checks samples and tags. Needs ffmpeg and clang or gcc:
 
     python test/decoders/run.py
 """
@@ -39,6 +39,14 @@ FILES = [
     ("hires.flac", 96000, 2, FLAC24, 75),
 ] + [(f"block{n}.flac", 44100, 2, [*FLAC16, "-frame_size", str(n), "-compression_level", str(level)], 0)
      for n, level in ((16, 5), (192, 12), (1024, 0), (1152, 8), (4096, 5), (4608, 12), (16384, 8))]
+# name, ffmpeg options, artist, album artist (None = no tag), album artist expected
+TAGS = [
+    ("v23.mp3", ["-id3v2_version", "3"], "Io & Tu", "Vari", "Vari"),
+    ("v24.mp3", ["-id3v2_version", "4"], "Name feat. Someone", None, "Name"),
+    ("tags.flac", [], "Name (ft. Someone, Else)", None, "Name"),
+    ("tags.m4a", ["-c:a", "aac"], "Daft Punk", "Città", "Città"),
+    ("tags.wav", [], "Featherweight", None, "Featherweight"),
+]
 # Small sizes make the buffer run out in the middle of a frame much more often
 BUFFERS = (8192, 3000, 2048)
 
@@ -64,14 +72,17 @@ def build(folder):
     for name in sorted(os.listdir(os.path.join(SRC, "audio"))):
         if name.endswith(".cpp"):
             jobs.append([CC, "-std=gnu++11", "-Wall", "-Wextra", *common, "-c", os.path.join(SRC, "audio", name)])
-    jobs.append([CC, "-std=gnu++11", *common, "-c", os.path.join(HERE, "decode.cpp")])
+    for name in ("decode", "tags"):
+        jobs.append([CC, "-std=gnu++11", *common, "-c", os.path.join(HERE, name + ".cpp")])
     for i, job in enumerate(jobs):
         job += ["-o", os.path.join(folder, f"{i}.o")]
     with ThreadPoolExecutor() as pool:
         list(pool.map(lambda job: must(*job), jobs))
-    program = os.path.join(folder, "decode")
-    must(CC, "-fsanitize=address", *(job[-1] for job in jobs), "-lstdc++", "-lm", "-o", program)
-    return program
+    library = [job[-1] for job in jobs[:-2]]
+    programs = [os.path.join(folder, name) for name in ("decode", "tags")]
+    for program, job in zip(programs, jobs[-2:]):
+        must(CC, "-fsanitize=address", job[-1], *library, "-lstdc++", "-lm", "-o", program)
+    return programs
 
 
 def samples(path):
@@ -104,11 +115,31 @@ def check(program, folder, item):
     return name, "identical" if snr == math.inf else f"ok, SNR {snr:.0f} dB"
 
 
+def check_tags(program, folder, item):
+    name, options, artist, album_artist, expected = item
+    path = os.path.join(folder, name)
+    tags = {"title": "Perché no", "artist": artist, "album": "Best of", "track": "7/12"}
+    has_disc = not name.endswith(".wav")
+    if has_disc:
+        tags["disc"] = "2/3"
+    if album_artist:
+        tags["album_artist"] = album_artist
+    metadata = [arg for key, value in tags.items() for arg in ("-metadata", f"{key}={value}")]
+    must("ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=d=2", *options, *metadata, path)
+    result = run(program, path)
+    got = result.stdout.split("|")
+    wanted = ["Perché no", artist, "Best of", expected, "2" if has_disc else "0", "7"]
+    if result.returncode or got[:6] != wanted or abs(int(got[6]) - 2000) > 60:
+        return name, f"FAILED: {result.stdout or result.stderr[:300]}"
+    return name, "tags ok"
+
+
 def main():
     with tempfile.TemporaryDirectory() as folder:
-        program = build(folder)
+        decode, tags = build(folder)
         with ThreadPoolExecutor() as pool:
-            results = list(pool.map(lambda item: check(program, folder, item), FILES))
+            results = list(pool.map(lambda item: check(decode, folder, item), FILES))
+            results += pool.map(lambda item: check_tags(tags, folder, item), TAGS)
     for name, text in results:
         print(f"{name:16} {text}")
     failed = sum("FAILED" in text for _, text in results)

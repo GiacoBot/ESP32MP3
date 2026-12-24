@@ -6,6 +6,7 @@
 
 #include "AudioEngine.h"
 #include "MusicPlayer.h"
+#include "SavedState.h"
 
 // Arduino frees the Bluetooth memory at boot unless this returns true
 extern "C" bool btInUse() { return true; }
@@ -137,6 +138,13 @@ static void copyName(char* dst, size_t size, const char* src, size_t len) {
     dst[len] = '\0';
 }
 
+// Shown in place of the name until it is known
+static void addressAsName(BluetoothDevice& device) {
+    const uint8_t* a = device.address;
+    snprintf(device.name, sizeof(device.name), "%02X:%02X:%02X:%02X:%02X:%02X", a[0], a[1], a[2], a[3], a[4], a[5]);
+    device.named = false;
+}
+
 void BluetoothManager::addDevice(const esp_bt_gap_cb_param_t* param) {
     BluetoothDevice found = {};
     memcpy(found.address, param->disc_res.bda, ESP_BD_ADDR_LEN);
@@ -179,10 +187,7 @@ void BluetoothManager::addDevice(const esp_bt_gap_cb_param_t* param) {
             known->named = true;
         }
     } else if (plays_audio) {
-        const uint8_t* a = found.address;
-        if (!found.named) {
-            snprintf(found.name, sizeof(found.name), "%02X:%02X:%02X:%02X:%02X:%02X", a[0], a[1], a[2], a[3], a[4], a[5]);
-        }
+        if (!found.named) addressAsName(found);
         devices.push_back(found);
     }
     xSemaphoreGive(devices_lock);
@@ -276,6 +281,7 @@ void BluetoothManager::handle(const Event& e) {
             if (link != Link::CONNECTED) break;
             media = e.value == ESP_A2D_AUDIO_STATE_STARTED ? Media::STREAMING : Media::STOPPED;
             media_since_ms = millis();
+            volume_nudge = isStreaming();
             Serial.printf("Bluetooth audio %s\n", isStreaming() ? "started" : "stopped");
             break;
         case Event::MEDIA_ACK:
@@ -291,9 +297,11 @@ void BluetoothManager::handle(const Event& e) {
         case Event::VOLUME_SUPPORT:
             remote_volume = e.ok;
             volume_dirty = true;
+            Serial.printf("The speaker %s its own volume\n", e.ok ? "has" : "does not have");
             break;
         case Event::VOLUME_ACK:
         case Event::REMOTE_VOLUME:
+            Serial.printf("Volume %d %s by the speaker\n", e.value, e.type == Event::VOLUME_ACK ? "accepted" : "reported");
             // Ignore the echo of our own commands, or two values in flight
             // could chase each other forever
             if (volume_dirty || millis() - volume_sent_ms < VOLUME_ECHO_MS) break;
@@ -359,36 +367,40 @@ void BluetoothManager::stopDiscovery() {
     if (scanning) esp_bt_gap_cancel_discovery();
 }
 
-std::vector<BluetoothDevice> BluetoothManager::getDiscoveredDevices() const {
-    std::vector<BluetoothDevice> copy;
-    if (!devices_lock) return copy;
+std::vector<BluetoothDevice> BluetoothManager::getDevices() const {
+    std::vector<BluetoothDevice> list;
+    if (has_last) list.push_back(last);
+    if (!devices_lock) return list;
     xSemaphoreTake(devices_lock, portMAX_DELAY);
-    copy = devices;
+    for (const auto& d : devices) {
+        if (!has_last || memcmp(d.address, last.address, ESP_BD_ADDR_LEN) != 0) list.push_back(d);
+        else if (d.named) list[0] = d;  // the name may have been unknown, or changed
+    }
     xSemaphoreGive(devices_lock);
-    return copy;
-}
-
-size_t BluetoothManager::getDiscoveredDeviceCount() const {
-    if (!devices_lock) return 0;
-    xSemaphoreTake(devices_lock, portMAX_DELAY);
-    const size_t count = devices.size();
-    xSemaphoreGive(devices_lock);
-    return count;
+    return list;
 }
 
 // --- Connection ---
 
 bool BluetoothManager::connect(const BluetoothDevice& device) {
     if (link != Link::IDLE) return false;
-    peer = device;
-    retries_left = CONNECT_RETRIES;
-    stopDiscovery();
-    link = Link::STOPPING_SCAN;
-    link_since_ms = millis();
+    reconnect = false;
+    // Who chooses a speaker wants to hear it, even after a pause
+    music_player.executeCommand(PlayerCommand::PLAY);
+    open(device, CONNECT_RETRIES);
     return true;
 }
 
+void BluetoothManager::open(const BluetoothDevice& device, uint8_t retries) {
+    peer = device;
+    retries_left = retries;
+    stopDiscovery();
+    link = Link::STOPPING_SCAN;
+    link_since_ms = millis();
+}
+
 void BluetoothManager::disconnect() {
+    reconnect = false;
     if (link == Link::IDLE) return;
     Serial.printf("Disconnecting from %s\n", peer.name);
     const bool was_connected = link == Link::CONNECTED;
@@ -417,6 +429,7 @@ void BluetoothManager::linkLost(const char* reason) {
     media = Media::STOPPED;
     remote_volume = false;
     peer = {};
+    next_call_ms = millis() + RECONNECT_INTERVAL_MS;
     if (was_connected) music_player.onDisconnected();
     startDiscovery();
 }
@@ -438,6 +451,7 @@ void BluetoothManager::handleConnection(const Event& e) {
         media = Media::STOPPED;
         volume_dirty = true;
         connection_event = true;
+        rememberPeer();
         music_player.onConnected();
     } else if (e.value == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
         if (link == Link::STOPPING_SCAN) return;  // from the previous link
@@ -454,6 +468,9 @@ void BluetoothManager::handleConnection(const Event& e) {
 
 void BluetoothManager::updateLink() {
     const uint32_t now = millis();
+    if (link == Link::IDLE && reconnect && !reconnection_held && (int32_t)(now - next_call_ms) >= 0) {
+        open(last, 0);
+    }
     if (asking_name && now - asking_since_ms > NAME_TIMEOUT_MS) {
         asking_name = false;
         continueDiscovery();
@@ -468,6 +485,38 @@ void BluetoothManager::updateLink() {
         esp_a2d_source_disconnect(peer.address);
         linkLost("timeout");
     }
+}
+
+// --- Last speaker used ---
+
+void BluetoothManager::start() {
+    SavedState::Speaker saved;
+    has_last = reconnect = SavedState::load(saved);
+    if (has_last) {
+        memcpy(last.address, saved.address, ESP_BD_ADDR_LEN);
+        strlcpy(last.name, saved.name, sizeof(last.name));
+        last.named = last.name[0] != '\0';
+        if (!last.named) addressAsName(last);
+        open(last, CONNECT_RETRIES);
+    } else {
+        startDiscovery();
+    }
+}
+
+void BluetoothManager::rememberPeer() {
+    const bool same = has_last && !memcmp(last.address, peer.address, ESP_BD_ADDR_LEN);
+    if (same && !peer.named) peer = last;  // connected by address: the name is known
+    last = peer;
+    has_last = reconnect = true;
+    SavedState::Speaker speaker = {};
+    memcpy(speaker.address, last.address, ESP_BD_ADDR_LEN);
+    if (last.named) strlcpy(speaker.name, last.name, sizeof(speaker.name));
+    SavedState::save(speaker);
+}
+
+void BluetoothManager::forgetLastSpeaker() {
+    has_last = reconnect = false;
+    SavedState::forgetSpeaker();
 }
 
 // Keeps the audio stream running while connected. During a pause it carries
@@ -493,16 +542,30 @@ void BluetoothManager::setVolume(uint8_t value) {
 }
 
 void BluetoothManager::updateVolume() {
-    if (!volume_dirty) return;
     // Quick presses become a single command
     if (remote_volume && millis() - volume_sent_ms < VOLUME_INTERVAL_MS) return;
-    volume_dirty = false;
-    if (remote_volume) {
-        volume_sent_ms = millis();
-        esp_avrc_ct_send_set_absolute_volume_cmd(TL_SET_VOLUME, volume);
+    if (volume_nudge && remote_volume) {
+        // Some headphones (Lenovo LP40) ignore the volume received while they
+        // connect, and stay silent until it changes with the audio running.
+        // One step down and back is too short to be heard.
+        volume_nudge = false;
+        volume_dirty = true;
+        if (volume >= VOLUME_STEP) {
+            sendVolume(volume - VOLUME_STEP);
+            return;
+        }
     }
+    if (!volume_dirty) return;
+    volume_dirty = false;
+    if (remote_volume) sendVolume(volume);
     // Either the speaker or this board lowers the volume, never both
     audio_engine.setVolume(remote_volume ? 127 : volume);
+}
+
+void BluetoothManager::sendVolume(uint8_t value) {
+    volume_sent_ms = millis();
+    esp_avrc_ct_send_set_absolute_volume_cmd(TL_SET_VOLUME, value);
+    Serial.printf("Volume %d sent to the speaker\n", value);
 }
 
 void BluetoothManager::handleButton(uint8_t key) {

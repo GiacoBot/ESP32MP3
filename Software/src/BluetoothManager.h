@@ -33,6 +33,9 @@ public:
     BluetoothManager(AudioEngine& engine, MusicPlayer& player);
     bool initialize(const char* local_name);
 
+    // Calls the last speaker used, or looks for a new one if there is none
+    void start();
+
     // Call from loop()
     void update();
 
@@ -40,8 +43,9 @@ public:
     void startDiscovery();
     void stopDiscovery();
     bool isDiscovering() const { return scan_wanted; }
-    std::vector<BluetoothDevice> getDiscoveredDevices() const;
-    size_t getDiscoveredDeviceCount() const;
+    // The last speaker used is always the first, even if it does not answer
+    // to the scan: most headphones do that only while pairing
+    std::vector<BluetoothDevice> getDevices() const;
 
     // --- Connection ---
     bool connect(const BluetoothDevice& device);
@@ -52,6 +56,14 @@ public:
     const char* getPeerName() const { return peer.name; }
     // True once after every new connection
     bool consumeConnectionEvent();
+
+    // --- Last speaker used ---
+    // It is called from time to time until it answers, unless the connection
+    // was closed from here
+    bool hasLastSpeaker() const { return has_last; }
+    void forgetLastSpeaker();
+    // No calls meanwhile: they stop the scan
+    void holdReconnection(bool hold) { reconnection_held = hold; }
 
     // --- Volume (0-127) ---
     void setVolume(uint8_t volume);
@@ -100,6 +112,9 @@ private:
     void updateLink();
     void updateMedia();
     void updateVolume();
+    void sendVolume(uint8_t value);
+    void open(const BluetoothDevice& device, uint8_t retries);
+    void rememberPeer();
     void openLink();
     void linkLost(const char* reason);
 
@@ -123,12 +138,19 @@ private:
     BluetoothDevice peer = {};
     bool connection_event = false;
 
+    BluetoothDevice last = {};
+    bool has_last = false;
+    bool reconnect = false;
+    bool reconnection_held = false;
+    uint32_t next_call_ms = 0;
+
     Media media = Media::STOPPED;
     uint32_t media_since_ms = 0;
 
     uint8_t volume = DEFAULT_VOLUME;
     bool remote_volume = false;
     bool volume_dirty = true;  // to be sent to the speaker
+    bool volume_nudge = false;  // to be changed once, now that the audio has started
     uint32_t volume_sent_ms = 0;
 };
 

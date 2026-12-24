@@ -16,28 +16,35 @@ void InputManager::initialize() {
 }
 
 InputEvent InputManager::read() {
-    if (injected_ != Button::NONE) {
-        const InputEvent event = {injected_, 0};
-        injected_ = Button::NONE;
+    if (injected_.button != Button::NONE) {
+        const InputEvent event = injected_;
+        injected_.button = Button::NONE;
         return event;
     }
     const uint32_t now = millis();
     for (int i = 0; i < COUNT; i++) {
         State& s = states_[i];
+        const Button button = BUTTONS[i].button;
         const bool pressed = digitalRead(BUTTONS[i].pin) == LOW;
         // React to the first contact, then ignore the bounces
         if (pressed != s.pressed && now - s.changed_ms >= DEBOUNCE_DELAY) {
+            const bool was_held = s.held;
             s.pressed = pressed;
             s.changed_ms = now;
             s.repeat_ms = now + LONG_PRESS_DURATION;
             s.repeats = 0;
-            if (pressed) return {BUTTONS[i].button, 0};
+            s.held = false;
+            if (button == Button::ENTER ? !pressed && !was_held : pressed) return {button, 0, false};
         }
-        const bool repeats = BUTTONS[i].button == Button::UP || BUTTONS[i].button == Button::DOWN;
-        if (repeats && s.pressed && (int32_t)(now - s.repeat_ms) >= 0) {
+        if (!s.pressed || (int32_t)(now - s.repeat_ms) < 0) continue;
+        if (button == Button::UP || button == Button::DOWN) {
             s.repeat_ms = now + LONG_PRESS_REPEAT_DELAY;
-            return {BUTTONS[i].button, ++s.repeats};
+            return {button, ++s.repeats, false};
+        }
+        if ((button == Button::ENTER || button == Button::LEFT) && !s.held) {
+            s.held = true;
+            return {button, 0, true};
         }
     }
-    return {Button::NONE, 0};
+    return {Button::NONE, 0, false};
 }

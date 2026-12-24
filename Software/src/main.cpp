@@ -6,6 +6,7 @@
 #include "DisplayManager.h"
 #include "InputManager.h"
 #include "Maintenance.h"
+#include "MusicLists.h"
 #include "MusicPlayer.h"
 #include "SerialConsole.h"
 #include "TrackLibrary.h"
@@ -14,11 +15,12 @@
 
 TrackLibrary library;
 AudioEngine audio_engine;
-MusicPlayer music_player(audio_engine, library);
+MusicLists music_lists(library);
+MusicPlayer music_player(audio_engine, music_lists);
 BluetoothManager bluetooth_manager(audio_engine, music_player);
 InputManager input_manager;
 DisplayManager display_manager;
-UserInterface user_interface(display_manager, input_manager, bluetooth_manager, music_player, library);
+UserInterface user_interface(display_manager, input_manager, bluetooth_manager, music_player, music_lists);
 
 void setup() {
     Serial.begin(SERIAL_BAUD_RATE);
@@ -38,7 +40,8 @@ void setup() {
     user_interface.loadLibrary();
     if (!audio_engine.begin()) Serial.println("Error: audio engine not started");
     if (!bluetooth_manager.initialize(BLUETOOTH_NAME)) Serial.println("Error: Bluetooth not started");
-    bluetooth_manager.startDiscovery();
+    bluetooth_manager.start();
+    user_interface.start();
 
     while (SHOW_SPLASH_SCREEN && millis() - splash_start < SPLASH_SCREEN_DURATION) delay(10);
     Serial.println("System ready!");

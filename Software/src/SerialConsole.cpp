@@ -9,10 +9,12 @@
 #include "DisplayManager.h"
 #include "InputManager.h"
 #include "Maintenance.h"
+#include "MusicLists.h"
 #include "MusicPlayer.h"
-#include "TrackLibrary.h"
+#include "SdFileSource.h"
 
 extern MusicPlayer music_player;
+extern MusicLists music_lists;
 extern TrackLibrary library;
 extern InputManager input_manager;
 extern DisplayManager display_manager;
@@ -57,6 +59,9 @@ void printStatus() {
                   music_player.getPositionMs() / 1000.0, library.durationMs(track) / 1000.0, library.title(track),
                   library.artist(track));
     const uint32_t sd_ms = SdFileSource::totalUs() / 1000;
+    Serial.printf("list=\"%s\" place=%d/%d shuffle=%d favorite=%d brightness=%d\n", music_lists.name(music_player.getList()),
+                  music_player.getQueuePosition(), music_player.getQueue().count(), music_player.isShuffled(),
+                  music_lists.playlists.isFavorite(track), display_manager.getBrightness());
     Serial.printf("card used=%u of %u MB, %u MHz, retries=%u\n", (unsigned)(SD.usedBytes() >> 20), (unsigned)(SD.totalBytes() >> 20),
                   sdCardMHz(), sdCardRetries());
     Serial.printf("audio rate=%u cpu=%u%% card=%u%% buffer=%ums lowest=%ums underruns=%u | sd %u KB at %u KB/s\n",
@@ -73,6 +78,8 @@ bool parseAddress(const char* text, uint8_t* address) {
 }
 
 bool pressKey(const char* name) {
+    const bool held = name && !strncmp(name, "hold ", 5);
+    if (held) name += 5;
     static const struct {
         const char* name;
         Button button;
@@ -80,7 +87,7 @@ bool pressKey(const char* name) {
                 {"right", Button::RIGHT}, {"enter", Button::ENTER}};
     for (const auto& key : KEYS) {
         if (name && !strcmp(name, key.name)) {
-            input_manager.inject(key.button);
+            input_manager.inject(key.button, held);
             return true;
         }
     }
@@ -118,14 +125,15 @@ void execute(char* line) {
     bool ok = true;
 
     if (!strcmp(line, "help")) {
-        Serial.println("status | play [n] | pause | next | prev | vol <0-127> | ls [from] |\n"
-                       "scan | devices | connect <n or address> | disconnect | reboot |\n"
-                       "key up|down|left|right|enter | screen |\n"
+        Serial.println("status | play [n] | pause | next | prev | vol <0-127> | shuffle <0-1> |\n"
+                       "ls [from] | queue | scan | devices | connect <n or address> | disconnect |\n"
+                       "forget (the last speaker) | reboot | key [hold] up|down|left|right|enter | screen |\n"
                        "test put <size> <baud> <name> | test play <name> | test clean");
     } else if (!strcmp(line, "status")) {
         printStatus();
     } else if (!strcmp(line, "play")) {
-        ok = number >= 0 ? music_player.executeCommand(PlayerCommand::PLAY_TRACK, number)
+        const ListId songs = {ListId::SONGS, 0};
+        ok = number >= 0 ? music_player.play(songs, music_lists.find(songs, number))
                          : music_player.executeCommand(PlayerCommand::PLAY);
     } else if (!strcmp(line, "pause")) {
         ok = music_player.executeCommand(PlayerCommand::PAUSE);
@@ -135,25 +143,32 @@ void execute(char* line) {
         ok = music_player.executeCommand(PlayerCommand::PREV_TRACK);
     } else if (!strcmp(line, "vol") && number >= 0 && number <= 127) {
         bluetooth_manager.setVolume((uint8_t)number);
+    } else if (!strcmp(line, "shuffle") && number >= 0) {
+        music_player.setShuffle(number > 0);
+    } else if (!strcmp(line, "queue")) {
+        const PlayQueue& queue = music_player.getQueue();
+        for (int i = 0; i < min(queue.count(), 20); i++) {
+            Serial.printf("%s%d %s\n", i == music_player.getQueuePosition() ? "> " : "  ", i, library.title(queue.track(i)));
+        }
     } else if (!strcmp(line, "ls")) {
         const int from = max(number, 0);
         const int to = min(from + 20, library.count());
         for (int i = from; i < to; i++) {
-            Serial.printf("%d %.1fs%s %s | %s | %s | %s\n", i, library.durationMs(i) / 1000.0,
+            Serial.printf("%d %.1fs%s %s | %s | %s | %s | %s | %d\n", i, library.durationMs(i) / 1000.0,
                           library.isDurationExact(i) ? "" : "~", library.path(i), library.title(i),
-                          library.artist(i), library.album(i));
+                          library.artist(i), library.albumArtist(i), library.album(i), library.number(i));
         }
     } else if (!strcmp(line, "scan")) {
         bluetooth_manager.startDiscovery();
     } else if (!strcmp(line, "devices")) {
         int i = 0;
-        for (const auto& device : bluetooth_manager.getDiscoveredDevices()) {
+        for (const auto& device : bluetooth_manager.getDevices()) {
             const uint8_t* a = device.address;
             Serial.printf("%d %02x:%02x:%02x:%02x:%02x:%02x %d dBm %s\n", i++, a[0], a[1], a[2], a[3], a[4],
                           a[5], device.rssi, device.name);
         }
     } else if (!strcmp(line, "connect")) {
-        const auto devices = bluetooth_manager.getDiscoveredDevices();
+        const auto devices = bluetooth_manager.getDevices();
         BluetoothDevice device = {};
         if (parseAddress(arg, device.address)) {
             strlcpy(device.name, arg, sizeof(device.name));
@@ -163,6 +178,8 @@ void execute(char* line) {
         }
     } else if (!strcmp(line, "disconnect")) {
         bluetooth_manager.disconnect();
+    } else if (!strcmp(line, "forget")) {
+        bluetooth_manager.forgetLastSpeaker();
     } else if (!strcmp(line, "key")) {
         ok = pressKey(arg);
     } else if (!strcmp(line, "screen")) {

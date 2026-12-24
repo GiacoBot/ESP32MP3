@@ -10,6 +10,9 @@ struct TrackInfo {
     char title[96];
     char artist[64];
     char album[64];
+    char album_artist[64];  // never empty if artist is known: see readTrackInfo()
+    uint16_t disc;          // 0 = unknown
+    uint16_t track;         // 0 = unknown
     uint32_t duration_ms;  // 0 = unknown
     bool duration_exact;   // false: estimated from the bitrate
 };

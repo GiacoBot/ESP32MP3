@@ -1,5 +1,6 @@
 #include "TrackInfo.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -114,16 +115,23 @@ struct Field {
     char* text;
     size_t size;
 };
-enum { TITLE, ARTIST, ALBUM, NONE };
+enum { TITLE, ARTIST, ALBUM, ALBUM_ARTIST, TRACK, DISC, NONE };
 static Field field(TrackInfo& info, int which) {
     switch (which) {
         case TITLE:  return {info.title, sizeof(info.title)};
         case ARTIST: return {info.artist, sizeof(info.artist)};
         case ALBUM:  return {info.album, sizeof(info.album)};
+        case ALBUM_ARTIST: return {info.album_artist, sizeof(info.album_artist)};
         default:     return {nullptr, 0};
     }
 }
 static void store(TrackInfo& info, int which, const uint8_t* s, size_t len, Encoding encoding) {
+    if (which == TRACK || which == DISC) {  // "3" or "3/12"
+        char number[8];
+        setText(number, sizeof(number), s, len, encoding);
+        (which == TRACK ? info.track : info.disc) = atoi(number);
+        return;
+    }
     const Field f = field(info, which);
     if (f.text && f.text[0] == '\0') setText(f.text, f.size, s, len, encoding);
 }
@@ -157,11 +165,17 @@ static void readId3v2(InputBuffer& in, TrackInfo& info) {
             if (!memcmp(h, "TT2", 3)) which = TITLE;
             else if (!memcmp(h, "TP1", 3)) which = ARTIST;
             else if (!memcmp(h, "TAL", 3)) which = ALBUM;
+            else if (!memcmp(h, "TP2", 3)) which = ALBUM_ARTIST;
+            else if (!memcmp(h, "TRK", 3)) which = TRACK;
+            else if (!memcmp(h, "TPA", 3)) which = DISC;
         } else {
             size = version == 4 ? synchsafe(h + 4) : be32(h + 4);
             if (!memcmp(h, "TIT2", 4)) which = TITLE;
             else if (!memcmp(h, "TPE1", 4)) which = ARTIST;
             else if (!memcmp(h, "TALB", 4)) which = ALBUM;
+            else if (!memcmp(h, "TPE2", 4)) which = ALBUM_ARTIST;
+            else if (!memcmp(h, "TRCK", 4)) which = TRACK;
+            else if (!memcmp(h, "TPOS", 4)) which = DISC;
             if (h[9] & (version == 4 ? 0x0C : 0xC0)) which = NONE;  // compressed, encrypted
         }
         in.consume(header);
@@ -181,7 +195,7 @@ static void readId3v2(InputBuffer& in, TrackInfo& info) {
             const uint8_t encoding = in.data()[0];
             if (encoding <= 3) store(info, which, value, n, (Encoding)encoding);
         }
-        if (info.title[0] && info.artist[0] && info.album[0]) break;
+        if (info.title[0] && info.artist[0] && info.album[0] && info.album_artist[0] && info.track && info.disc) break;
         if (!in.seek(next)) return;
     }
 }
@@ -191,6 +205,7 @@ static void readId3v1(InputBuffer& in, TrackInfo& info) {
     store(info, TITLE, in.data() + 3, 30, Encoding::LATIN1);
     store(info, ARTIST, in.data() + 33, 30, Encoding::LATIN1);
     store(info, ALBUM, in.data() + 63, 30, Encoding::LATIN1);
+    if (in.data()[125] == 0) info.track = in.data()[126];
 }
 
 static void readFlacTags(InputBuffer& in, TrackInfo& info) {
@@ -212,11 +227,17 @@ static void readFlacTags(InputBuffer& in, TrackInfo& info) {
                 if (size > next || after > next) return;
                 const uint32_t len = size < MAX_VALUE ? size : MAX_VALUE;
                 if (!in.ensure(len)) return;
-                const char* s = (const char*)in.data();
-                const uint8_t* v = in.data();
-                if (len > 6 && !strncasecmp(s, "TITLE=", 6)) store(info, TITLE, v + 6, len - 6, Encoding::UTF8);
-                else if (len > 7 && !strncasecmp(s, "ARTIST=", 7)) store(info, ARTIST, v + 7, len - 7, Encoding::UTF8);
-                else if (len > 6 && !strncasecmp(s, "ALBUM=", 6)) store(info, ALBUM, v + 6, len - 6, Encoding::UTF8);
+                static const struct {
+                    const char* name;
+                    int which;
+                } NAMES[] = {{"TITLE=", TITLE}, {"ARTIST=", ARTIST}, {"ALBUM=", ALBUM},
+                             {"ALBUMARTIST=", ALBUM_ARTIST}, {"ALBUM ARTIST=", ALBUM_ARTIST},
+                             {"TRACKNUMBER=", TRACK}, {"DISCNUMBER=", DISC}};
+                for (const auto& n : NAMES) {
+                    const size_t skip = strlen(n.name);
+                    if (len <= skip || strncasecmp((const char*)in.data(), n.name, skip)) continue;
+                    store(info, n.which, in.data() + skip, len - skip, Encoding::UTF8);
+                }
                 if (!in.seek(after)) return;
             }
             return;
@@ -232,13 +253,21 @@ static void readMp4Tags(InputBuffer& in, const Mp4Info& mp4, TrackInfo& info) {
         if (item.type == fourcc('\xA9', 'n', 'a', 'm')) which = TITLE;
         else if (item.type == fourcc('\xA9', 'A', 'R', 'T')) which = ARTIST;
         else if (item.type == fourcc('\xA9', 'a', 'l', 'b')) which = ALBUM;
+        else if (item.type == fourcc('a', 'A', 'R', 'T')) which = ALBUM_ARTIST;
+        else if (item.type == fourcc('t', 'r', 'k', 'n')) which = TRACK;
+        else if (item.type == fourcc('d', 'i', 's', 'k')) which = DISC;
         if (which == NONE || !readMp4Box(in, item.content, item.end, data) ||
             data.type != fourcc('d', 'a', 't', 'a') || data.end < data.content + 8) {
             continue;
         }
         uint32_t len = data.end - data.content - 8;  // after type and locale
         if (len > MAX_VALUE) len = MAX_VALUE;
-        if (in.seek(data.content + 8) && in.ensure(len)) store(info, which, in.data(), len, Encoding::UTF8);
+        if (!in.seek(data.content + 8) || !in.ensure(len)) continue;
+        if (which == TRACK || which == DISC) {  // binary: 0, number, total
+            if (len >= 4) (which == TRACK ? info.track : info.disc) = in.data()[2] << 8 | in.data()[3];
+        } else {
+            store(info, which, in.data(), len, Encoding::UTF8);
+        }
     }
 }
 
@@ -258,6 +287,7 @@ static void readWavTags(InputBuffer& in, TrackInfo& info) {
                 if (!memcmp(h, "INAM", 4)) which = TITLE;
                 else if (!memcmp(h, "IART", 4)) which = ARTIST;
                 else if (!memcmp(h, "IPRD", 4)) which = ALBUM;
+                else if (!memcmp(h, "IPRT", 4) || !memcmp(h, "ITRK", 4)) which = TRACK;
                 const uint32_t n = le32(h + 4);
                 in.consume(8);
                 const uint32_t after = in.position() + n + (n & 1);
@@ -277,6 +307,23 @@ static void titleFromPath(const char* path, TrackInfo& info) {
     name = name ? name + 1 : path;
     const char* dot = strrchr(name, '.');
     store(info, TITLE, (const uint8_t*)name, dot && dot > name ? dot - name : strlen(name), Encoding::UTF8);
+}
+
+// Without an artist for the whole album, takes the one of the track without
+// the guests: "Name feat. Someone" goes together with the songs of "Name"
+static void guessAlbumArtist(TrackInfo& info) {
+    if (info.album_artist[0]) return;
+    memcpy(info.album_artist, info.artist, sizeof(info.album_artist));
+    static const char* const GUESTS[] = {"feat.", "feat ", "ft.", "ft ", "featuring "};
+    for (char* p = info.album_artist; *p; p++) {
+        if (p == info.album_artist || (p[-1] != ' ' && p[-1] != '(' && p[-1] != '[')) continue;
+        for (const char* word : GUESTS) {
+            if (strncasecmp(p, word, strlen(word))) continue;
+            while (p > info.album_artist && strchr(" ([,;-", p[-1])) p--;
+            if (p > info.album_artist) *p = '\0';
+            return;
+        }
+    }
 }
 
 // --- Public functions ---
@@ -323,6 +370,7 @@ bool readTrackInfo(InputBuffer& in, const char* path, TrackInfo& info) {
         delete decoder;
     }
     titleFromPath(path, info);
+    guessAlbumArtist(info);
     return ok;
 }
 

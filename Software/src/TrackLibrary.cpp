@@ -10,41 +10,27 @@
 #include "audio/AudioMemory.h"
 #include "audio/Decoder.h"
 #include "audio/TrackInfo.h"
+#include "lists/TextOrder.h"
 #include "settings.h"
 
 static const char INDEX_DIR[] = "/.playlist";
 static const char INDEX_FILE[] = "/.playlist/library.idx";
 static const char INDEX_TEMP[] = "/.playlist/library.new";
 static const uint32_t MAGIC = 0x4C4D5345;  // "ESML"
-static const uint32_t VERSION = 1;
+static const uint32_t VERSION = 2;
 static const size_t MAX_PATH = 255;  // longest path accepted by AudioEngine
 static const int MAX_DEPTH = 10;
+static const size_t MAX_PLAYLISTS = 100;
 
-// Case-insensitive, with numbers in the natural order: "Track 2" < "Track 10"
-static int comparePaths(const char* a, const char* b) {
-    while (*a && *b) {
-        if (isdigit((uint8_t)*a) && isdigit((uint8_t)*b)) {
-            char *end_a, *end_b;
-            const unsigned long x = strtoul(a, &end_a, 10), y = strtoul(b, &end_b, 10);
-            if (x != y) return x < y ? -1 : 1;
-            a = end_a;
-            b = end_b;
-            continue;
-        }
-        // A folder comes before the files that begin with the same name
-        const int x = *a == '/' ? 1 : tolower((uint8_t)*a);
-        const int y = *b == '/' ? 1 : tolower((uint8_t)*b);
-        if (x != y) return x - y;
-        a++;
-        b++;
-    }
-    return (uint8_t)*a - (uint8_t)*b;
+// compareText(), but never 0 for different paths ("01.mp3" and "1.mp3")
+static int compareUnique(const char* a, const char* b) {
+    const int order = compareText(a, b);
+    return order ? order : strcmp(a, b);
 }
 
-// Same, but never 0 for different paths ("01.mp3" and "1.mp3")
-static int compareUnique(const char* a, const char* b) {
-    const int order = comparePaths(a, b);
-    return order ? order : strcmp(a, b);
+static bool isPlaylist(const char* name) {
+    const char* dot = strrchr(name, '.');
+    return dot && (!strcasecmp(dot, ".m3u") || !strcasecmp(dot, ".m3u8"));
 }
 
 // Grows an array in PSRAM. False when memory is finished: the content stays.
@@ -107,6 +93,8 @@ void TrackLibrary::scan(char* path, size_t length, int depth, void* file_info) {
         memcpy(path + length + 1, file.fname, name + 1);
         if (file.fattrib & AM_DIR) {
             if (depth < MAX_DEPTH) scan(path, length + 1 + name, depth + 1, file_info);
+        } else if (isPlaylist(file.fname)) {
+            if (playlists_.size() < MAX_PLAYLISTS) playlists_.push_back(path);
         } else if (isSupportedAudioFile(path)) {
             Entry entry = {};
             entry.path = addText(path);
@@ -144,6 +132,22 @@ const TrackLibrary::Entry* TrackLibrary::find(const char* path) const {
     return nullptr;
 }
 
+int TrackLibrary::indexOf(const char* path) const {
+    // First the exact name, then without looking at the capital letters: for
+    // the card they are the same file
+    const Entry* exact = find(path);
+    if (exact) return exact - entries_ < playable_ ? exact - entries_ : -1;
+    const char* text = text_;
+    const Entry* end = entries_ + playable_;
+    const Entry* e = std::lower_bound(entries_, entries_ + playable_, path, [text](const Entry& entry, const char* p) {
+        return compareText(text + entry.path, p) < 0;
+    });
+    for (; e < end && compareText(text + e->path, path) == 0; e++) {
+        if (!strcasecmp(text + e->path, path)) return e - entries_;
+    }
+    return -1;
+}
+
 void TrackLibrary::readTags(Entry& entry, InputBuffer& in) {
     static TrackInfo info;
     SdFileSource file;
@@ -157,6 +161,9 @@ void TrackLibrary::readTags(Entry& entry, InputBuffer& in) {
     entry.title = addText(info.title);
     entry.artist = addText(info.artist);
     entry.album = addText(info.album);
+    // Most of the times it is the same text
+    entry.album_artist = strcmp(info.album_artist, info.artist) ? addText(info.album_artist) : entry.artist;
+    entry.number = info.disc * 1000 + info.track;
     entry.duration_ms = info.duration_ms;
     entry.flags = PLAYABLE | (info.duration_exact ? EXACT : 0);
 }
@@ -184,6 +191,9 @@ bool TrackLibrary::load(const Progress& progress) {
         entry.title = addText(old.text_ + known->title);
         entry.artist = addText(old.text_ + known->artist);
         entry.album = addText(old.text_ + known->album);
+        entry.album_artist = known->album_artist == known->artist ? entry.artist
+                                                                  : addText(old.text_ + known->album_artist);
+        entry.number = known->number;
         entry.duration_ms = known->duration_ms;
         entry.flags = known->flags | KNOWN;
     }
@@ -234,7 +244,7 @@ bool TrackLibrary::readIndex() {
              text_[h.text_size - 1] == '\0';
         for (uint32_t i = 0; ok && i < h.total; i++) {
             const Entry& e = entries_[i];
-            ok = std::max(std::max(e.path, e.title), std::max(e.artist, e.album)) < h.text_size;
+            ok = std::max({e.path, e.title, e.artist, e.album, e.album_artist}) < h.text_size;
         }
     }
     file.close();
