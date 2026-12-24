@@ -4,10 +4,12 @@
 // =================================================================================
 // HARDWARE CONFIGURATION
 // =================================================================================
-// Define here your board version
-// Uncomment only one of the following lines to select the hardware configuration
-#define DEV_BOARD_REV_1_0
+// The board is chosen by the PlatformIO environment, see platformio.ini. Without
+// a choice it is Rev 1.0. For other boards uncomment the following line.
 // #define CUSTOM_BOARD
+#if !defined(DEV_BOARD_REV_1_1) && !defined(CUSTOM_BOARD)
+#define DEV_BOARD_REV_1_0
+#endif
 
 
 // =================================================================================
@@ -83,9 +85,9 @@ const unsigned char splash_screen_logo[] PROGMEM = {
 
 
 // =================================================================================
-// DEV BOARD V1.0 CONFIGURATION
+// DEV BOARD REV 1.0 AND REV 1.1 CONFIGURATION
 // =================================================================================
-#if defined(DEV_BOARD_REV_1_0)
+#if defined(DEV_BOARD_REV_1_0) || defined(DEV_BOARD_REV_1_1)
 
 // --- SPI BUS ---
 #define SPI_MISO 26
@@ -115,15 +117,21 @@ const unsigned char splash_screen_logo[] PROGMEM = {
 
 // --- Input Buttons ---
 #define BTN_UP    13
+#define BTN_RIGHT 15
+#if defined(DEV_BOARD_REV_1_1) // From the schematic, never tried on a real board
+#define BTN_DOWN  5
+#define BTN_LEFT  17
+#define BTN_ENTER 4
+#else
 #define BTN_DOWN  17
 #define BTN_LEFT  4
-#define BTN_RIGHT 15
 #define BTN_ENTER 2
+#endif
 #define DEBOUNCE_DELAY 30 // in milliseconds
 #define LONG_PRESS_DURATION 500 // ms before a held button repeats, or does its second action
 #define LONG_PRESS_REPEAT_DELAY 100 // ms between repetitions
 
-#endif // DEV_BOARD_REV_1_0
+#endif // DEV_BOARD_REV_1_0 || DEV_BOARD_REV_1_1
 
 // =================================================================================
 // CUSTOM BOARD CONFIGURATION (Example)
