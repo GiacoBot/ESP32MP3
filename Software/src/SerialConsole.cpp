@@ -1,16 +1,21 @@
 #include "SerialConsole.h"
 
 #include <Arduino.h>
+#include <SD.h>
 #include <esp_ota_ops.h>
 
 #include "AudioEngine.h"
 #include "BluetoothManager.h"
+#include "DisplayManager.h"
+#include "InputManager.h"
 #include "Maintenance.h"
 #include "MusicPlayer.h"
-#include "PlaylistManager.h"
+#include "TrackLibrary.h"
 
 extern MusicPlayer music_player;
-extern PlaylistManager playlist_manager;
+extern TrackLibrary library;
+extern InputManager input_manager;
+extern DisplayManager display_manager;
 extern BluetoothManager bluetooth_manager;
 extern AudioEngine audio_engine;
 
@@ -39,6 +44,7 @@ void printStatus() {
                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                   (unsigned)ESP.getPsramSize(), (unsigned)ESP.getFreePsram());
     const AudioEngine::Stats audio = audio_engine.stats();
+    const int track = music_player.getCurrentTrackIndex();
     // BTC_TASK also runs the A2DP audio callback
     Serial.printf("stack free loop=%u audio=%u BTC_TASK=%u\n",
                   (unsigned)uxTaskGetStackHighWaterMark(nullptr), audio.stack_free,
@@ -46,13 +52,13 @@ void printStatus() {
     Serial.printf("bt=%s device=\"%s\" streaming=%d volume=%u%s\n", bt,
                   bluetooth_manager.getPeerName().c_str(), bluetooth_manager.isStreaming(),
                   bluetooth_manager.getVolume(), bluetooth_manager.hasRemoteVolume() ? " (speaker)" : "");
-    Serial.printf("player=%s track=%d/%u pos=%.1f/%.1f title=\"%s\" artist=\"%s\"\n", player,
-                  music_player.getCurrentTrackIndex(), (unsigned)playlist_manager.getTrackCount(),
-                  music_player.getPositionMs() / 1000.0, music_player.getDurationMs() / 1000.0,
-                  music_player.getCurrentInfo().title, music_player.getCurrentInfo().artist);
-    const uint32_t sd_ms = SdFileSource::totalMs();
-    Serial.printf("audio rate=%u cpu=%u%% buffer=%ums lowest=%ums underruns=%u | sd %u KB at %u KB/s\n",
-                  audio.sample_rate, audio.cpu_percent, audio.buffered_ms, audio.min_buffer_ms,
+    Serial.printf("player=%s track=%d/%d pos=%.1f/%.1f title=\"%s\" artist=\"%s\"\n", player,
+                  track, library.count(),
+                  music_player.getPositionMs() / 1000.0, library.durationMs(track) / 1000.0, library.title(track),
+                  library.artist(track));
+    const uint32_t sd_ms = SdFileSource::totalUs() / 1000;
+    Serial.printf("audio rate=%u cpu=%u%% card=%u%% buffer=%ums lowest=%ums underruns=%u | sd %u KB at %u KB/s\n",
+                  audio.sample_rate, audio.cpu_percent, audio.card_percent, audio.buffered_ms, audio.min_buffer_ms,
                   audio.underruns, SdFileSource::totalKBytes(),
                   sd_ms ? (uint32_t)((uint64_t)SdFileSource::totalKBytes() * 1000 / sd_ms) : 0);
 }
@@ -64,6 +70,45 @@ bool parseAddress(const char* text, uint8_t* address) {
     return true;
 }
 
+bool pressKey(const char* name) {
+    static const struct {
+        const char* name;
+        Button button;
+    } KEYS[] = {{"up", Button::UP}, {"down", Button::DOWN}, {"left", Button::LEFT},
+                {"right", Button::RIGHT}, {"enter", Button::ENTER}};
+    for (const auto& key : KEYS) {
+        if (name && !strcmp(name, key.name)) {
+            input_manager.inject(key.button);
+            return true;
+        }
+    }
+    return false;
+}
+
+// Files for the tests live in their own hidden folder, away from the music
+bool test(char* arg) {
+    static const char DIR[] = "/.test";
+    char name[40], path[64];
+    unsigned size = 0, baud = 0;
+    const bool put = sscanf(arg, "put %u %u %39s", &size, &baud, name) == 3;
+    if (put || sscanf(arg, "play %39s", name) == 1) {
+        if (strchr(name, '/')) return false;
+        snprintf(path, sizeof(path), "%s/%s", DIR, name);
+        if (put) return Maintenance::receiveFile(path, size, baud);
+        audio_engine.play(path, -1);
+        return true;
+    }
+    if (strcmp(arg, "clean")) return false;
+    File dir = SD.open(DIR);
+    while (File file = dir.openNextFile()) {
+        const String full = file.path();
+        file.close();
+        if (!SD.remove(full)) return false;
+    }
+    dir.close();
+    return SD.rmdir(DIR);
+}
+
 void execute(char* line) {
     char* arg = strchr(line, ' ');
     if (arg) *arg++ = '\0';
@@ -72,7 +117,9 @@ void execute(char* line) {
 
     if (!strcmp(line, "help")) {
         Serial.println("status | play [n] | pause | next | prev | vol <0-127> | ls [from] |\n"
-                       "scan | devices | connect <n or address> | disconnect | reboot");
+                       "scan | devices | connect <n or address> | disconnect | reboot |\n"
+                       "key up|down|left|right|enter | screen |\n"
+                       "test put <size> <baud> <name> | test play <name> | test clean");
     } else if (!strcmp(line, "status")) {
         printStatus();
     } else if (!strcmp(line, "play")) {
@@ -88,9 +135,11 @@ void execute(char* line) {
         bluetooth_manager.setVolume((uint8_t)number);
     } else if (!strcmp(line, "ls")) {
         const int from = max(number, 0);
-        const int to = min(from + 20, (int)playlist_manager.getTrackCount());
+        const int to = min(from + 20, library.count());
         for (int i = from; i < to; i++) {
-            Serial.printf("%d %s\n", i, playlist_manager.getTrackPath(i).c_str());
+            Serial.printf("%d %.1fs%s %s | %s | %s | %s\n", i, library.durationMs(i) / 1000.0,
+                          library.isDurationExact(i) ? "" : "~", library.path(i), library.title(i),
+                          library.artist(i), library.album(i));
         }
     } else if (!strcmp(line, "scan")) {
         bluetooth_manager.startDiscovery();
@@ -112,6 +161,12 @@ void execute(char* line) {
         }
     } else if (!strcmp(line, "disconnect")) {
         bluetooth_manager.disconnect();
+    } else if (!strcmp(line, "key")) {
+        ok = pressKey(arg);
+    } else if (!strcmp(line, "screen")) {
+        display_manager.dump(Serial);
+    } else if (!strcmp(line, "test")) {
+        ok = arg && test(arg);
     } else if (!strcmp(line, "reboot")) {
         Serial.println("ok");
         Serial.flush();

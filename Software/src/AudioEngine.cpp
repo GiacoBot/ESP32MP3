@@ -69,19 +69,18 @@ AudioEngine::Event AudioEngine::poll() {
         xQueueReceive(markers_, &marker, 0);
         if (stale) continue;
         current_ = marker;
-        return {EventType::STARTED, marker.id};
+        return {EventType::STARTED, marker.id, 0};
     }
     InternalEvent e;
     while (events_ && xQueueReceive(events_, &e, 0) == pdTRUE) {
         if (e.session == session_) return e.event;
     }
-    return {EventType::NONE, -1};
+    return {EventType::NONE, -1, 0};
 }
 
 uint32_t AudioEngine::positionMs() const {
     if (current_.id < 0 || current_.session != session_) return 0;
-    const uint32_t ms = (uint64_t)(uint32_t)(consumed_ - current_.frame) * 1000 / OUTPUT_RATE;
-    return current_.duration_ms && ms > current_.duration_ms ? current_.duration_ms : ms;
+    return (uint64_t)(uint32_t)(consumed_ - current_.frame) * 1000 / OUTPUT_RATE;
 }
 
 AudioEngine::Stats AudioEngine::stats() const {
@@ -90,7 +89,9 @@ AudioEngine::Stats AudioEngine::stats() const {
     s.underruns = underruns_;
     s.min_buffer_ms = min_buffer_ / MS_TO_FRAMES;
     const uint32_t frames = busy_frames_;
-    s.cpu_percent = frames ? (uint64_t)busy_us_ * OUTPUT_RATE / frames / 10000 : 0;
+    const uint32_t card = card_us_;
+    s.cpu_percent = frames ? (uint64_t)(busy_us_ - card) * OUTPUT_RATE / frames / 10000 : 0;
+    s.card_percent = frames ? (uint64_t)card * OUTPUT_RATE / frames / 10000 : 0;
     s.sample_rate = file_rate_;
     s.stack_free = task_ ? uxTaskGetStackHighWaterMark(task_) : 0;
     return s;
@@ -210,6 +211,7 @@ bool AudioEngine::openTrack(const Request& request) {
     if (!resampler_.configure(f.sample_rate, OUTPUT_RATE)) return false;
     file_rate_ = f.sample_rate;
     busy_us_ = 0;
+    card_us_ = 0;
     busy_frames_ = 0;
     track_id_ = request.id;
     track_open_ = true;
@@ -217,7 +219,6 @@ bool AudioEngine::openTrack(const Request& request) {
 
     Marker marker;
     marker.frame = written_;
-    marker.duration_ms = (uint64_t)f.total_frames * 1000 / f.sample_rate;
     marker.id = request.id;
     marker.session = request.session;
     xQueueSend(markers_, &marker, 0);
@@ -232,13 +233,15 @@ void AudioEngine::closeTrack() {
 
 bool AudioEngine::decodeBlock() {
     const int64_t start = esp_timer_get_time();
+    const uint64_t card_start = SdFileSource::totalUs();
     const int frames = decoder_->decode(block_);
+    card_us_ += SdFileSource::totalUs() - card_start;
     if (frames <= 0) {
         const bool failed = frames < 0 || input_.failed();
         closeTrack();
         ended_ = true;
         if (failed) Serial.println("Track interrupted by a read or decoding error");
-        notify(EventType::NEED_NEXT, track_id_);
+        notify(EventType::NEED_NEXT, track_id_, failed ? 0 : (uint64_t)busy_frames_ * 1000 / OUTPUT_RATE);
         return false;
     }
     const AudioFormat& f = decoder_->format();
@@ -284,7 +287,7 @@ bool AudioEngine::pushBlock() {
     return true;
 }
 
-void AudioEngine::notify(EventType type, int id) {
-    const InternalEvent e = {{type, id}, task_session_};
+void AudioEngine::notify(EventType type, int id, uint32_t measured_ms) {
+    const InternalEvent e = {{type, id, measured_ms}, task_session_};
     xQueueSend(events_, &e, pdMS_TO_TICKS(100));
 }

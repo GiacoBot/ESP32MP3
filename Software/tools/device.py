@@ -5,6 +5,8 @@
     device.py cmd status "play 3"
     device.py log 20            # current log, without restarting the board
     device.py log 20 --reset    # restart the board and show the boot log
+    device.py screen            # what the display shows
+    device.py put tone.flac     # test file, then: cmd "test play tone.flac"
     device.py install .pio/build/recovery     # first installation, needs ENTER
 
 Needs pyserial, already included in PlatformIO's own Python.
@@ -100,13 +102,12 @@ def firmware_id(image):
     return image[0xB0:0xB8].hex()
 
 
-def send_image(s, image):
-    s.write(f"UPDATE {len(image)} {hashlib.md5(image).hexdigest()}\n".encode())
+def send_chunks(s, data):
     chunk_size = int(wait_for(s, "OK SEND", 5).split()[2])
     s.timeout = 5  # erasing flash blocks can take a while
     offset, percent, started = 0, -1, time.monotonic()
-    while offset < len(image):
-        chunk = image[offset:offset + chunk_size]
+    while offset < len(data):
+        chunk = data[offset:offset + chunk_size]
         s.write(chunk + struct.pack("<I", zlib.crc32(chunk)))
         answer = s.read(1)
         if answer == b"K":
@@ -114,12 +115,11 @@ def send_image(s, image):
         elif answer != b"R":
             s.timeout = 0.5
             raise DeviceError(f"transfer stopped at {offset}: {(answer + s.read(200))!r}")
-        if offset * 10 // len(image) != percent:
-            percent = offset * 10 // len(image)
+        if offset * 10 // len(data) != percent:
+            percent = offset * 10 // len(data)
             print(f"  {percent * 10}%", flush=True)
     s.timeout = 0.1
-    wait_for(s, "OK DONE", 15)
-    print(f"  sent {len(image)} bytes in {time.monotonic() - started:.0f} s")
+    print(f"  sent {len(data)} bytes in {time.monotonic() - started:.0f} s")
 
 
 def update(s, path, confirm):
@@ -135,7 +135,9 @@ def update(s, path, confirm):
     time.sleep(0.05)
     s.baudrate = FAST_BAUD
     time.sleep(0.05)
-    send_image(s, image)
+    s.write(f"UPDATE {len(image)} {hashlib.md5(image).hexdigest()}\n".encode())
+    send_chunks(s, image)
+    wait_for(s, "OK DONE", 15)
     s.baudrate = BAUD
     if not confirm:
         return
@@ -150,6 +152,34 @@ def update(s, path, confirm):
             return
     raise DeviceError("new firmware not confirmed: the board goes back to the old one "
                       "at the next reset")
+
+
+def put(s, path):
+    """Copy a file into the test folder of the SD card."""
+    with open(path, "rb") as f:
+        data = f.read()
+    print(os.path.basename(path))
+    s.reset_input_buffer()
+    s.write(f"test put {len(data)} {FAST_BAUD} {os.path.basename(path)}\n".encode())
+    wait_for(s, "OK BAUD", 3)
+    s.baudrate = FAST_BAUD
+    try:
+        send_chunks(s, data)
+    finally:
+        s.baudrate = BAUD
+    wait_for(s, "ok", 3)
+
+
+def screen(s):
+    """Print the display content, two rows of pixels for each line of text."""
+    s.reset_input_buffer()
+    s.write(b"screen\n")
+    rows = [line for line in lines(s, 2) if len(line) == 128 and set(line) <= {"0", "1"}]
+    if len(rows) != 64:
+        raise DeviceError("no screen from the board")
+    rows = [row[::-1] for row in rows[::-1]]  # the display is mounted upside down
+    for top, bottom in zip(rows[::2], rows[1::2]):
+        print("".join(" ▀▄█"[int(a) + 2 * int(b)] for a, b in zip(top, bottom)))
 
 
 def boot_mode(s):
@@ -232,6 +262,9 @@ def main():
     p = sub.add_parser("log")
     p.add_argument("seconds", type=float, nargs="?", default=10)
     p.add_argument("--reset", action="store_true")
+    p = sub.add_parser("put")
+    p.add_argument("files", nargs="+")
+    sub.add_parser("screen")
     p = sub.add_parser("install")
     p.add_argument("build_dir")
     p.add_argument("--packages", default=os.path.expanduser("~/.platformio/packages"))
@@ -245,6 +278,11 @@ def main():
         with open_port(args.port or find_port()) as s:
             if args.action == "update":
                 update(s, args.image, not args.no_confirm)
+            elif args.action == "put":
+                for path in args.files:
+                    put(s, path)
+            elif args.action == "screen":
+                screen(s)
             elif args.action == "cmd":
                 if not all([command(s, c) for c in args.commands]):
                     return 1

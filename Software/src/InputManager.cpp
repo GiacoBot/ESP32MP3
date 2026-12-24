@@ -1,71 +1,43 @@
 #include "InputManager.h"
 
-InputManager::InputManager() {
-    // Initialize all state-tracking arrays
-    for (int i = 0; i < NUM_BUTTONS; i++) {
-        last_button_state[i] = HIGH; // Buttons are pulled up, so HIGH is the idle state
-        button_state[i] = HIGH;
-        last_debounce_time[i] = 0;
-        press_start_time[i] = 0;
-        last_repeat_time[i] = 0;
-        is_long_press_registered[i] = false;
-    }
-}
+#include "settings.h"
+
+static const struct {
+    uint8_t pin;
+    Button button;
+} BUTTONS[] = {{BTN_UP, Button::UP},
+               {BTN_DOWN, Button::DOWN},
+               {BTN_LEFT, Button::LEFT},
+               {BTN_RIGHT, Button::RIGHT},
+               {BTN_ENTER, Button::ENTER}};
 
 void InputManager::initialize() {
-    Serial.println("Setting up button pins for polling...");
-    for (int i = 0; i < NUM_BUTTONS; i++) {
-        pinMode(button_pins[i], INPUT_PULLUP);
-    }
+    for (const auto& b : BUTTONS) pinMode(b.pin, INPUT_PULLUP);
 }
 
-InputEvent InputManager::handleInputs() {
-    unsigned long current_millis = millis();
-
-    for (int i = 0; i < NUM_BUTTONS; i++) {
-        // --- Debouncing Logic ---
-        int reading = digitalRead(button_pins[i]);
-        if (reading != last_button_state[i]) {
-            last_debounce_time[i] = current_millis;
+InputEvent InputManager::read() {
+    if (injected_ != Button::NONE) {
+        const InputEvent event = {injected_, 0};
+        injected_ = Button::NONE;
+        return event;
+    }
+    const uint32_t now = millis();
+    for (int i = 0; i < COUNT; i++) {
+        State& s = states_[i];
+        const bool pressed = digitalRead(BUTTONS[i].pin) == LOW;
+        // React to the first contact, then ignore the bounces
+        if (pressed != s.pressed && now - s.changed_ms >= DEBOUNCE_DELAY) {
+            s.pressed = pressed;
+            s.changed_ms = now;
+            s.repeat_ms = now + LONG_PRESS_DURATION;
+            s.repeats = 0;
+            if (pressed) return {BUTTONS[i].button, 0};
         }
-        last_button_state[i] = reading;
-
-        if ((current_millis - last_debounce_time[i]) > DEBOUNCE_DELAY) {
-            // The reading has been stable, proceed if it's different from the current state
-            if (reading != button_state[i]) {
-                button_state[i] = reading;
-
-                // --- Event Logic ---
-                if (button_state[i] == LOW) {
-                    // --- BUTTON PRESSED ---
-                    press_start_time[i] = current_millis;
-                    is_long_press_registered[i] = false;
-                } else {
-                    // --- BUTTON RELEASED ---
-                    if (!is_long_press_registered[i]) {
-                        // If a long press was never registered, it's a short press
-                        return short_press_events[i];
-                    }
-                }
-            }
-        }
-
-        // --- Long Press and Repeat Logic (while button is held down) ---
-        if (button_state[i] == LOW) {
-            // Check for initial long press
-            if (!is_long_press_registered[i] && (current_millis - press_start_time[i]) > LONG_PRESS_DURATION) {
-                is_long_press_registered[i] = true;
-                last_repeat_time[i] = current_millis;
-                return long_press_events[i];
-            }
-            // Check for subsequent repeat events
-            else if (is_long_press_registered[i] && (current_millis - last_repeat_time[i]) > LONG_PRESS_REPEAT_DELAY) {
-                last_repeat_time[i] = current_millis;
-                return repeat_events[i];
-            }
+        const bool repeats = BUTTONS[i].button == Button::UP || BUTTONS[i].button == Button::DOWN;
+        if (repeats && s.pressed && (int32_t)(now - s.repeat_ms) >= 0) {
+            s.repeat_ms = now + LONG_PRESS_REPEAT_DELAY;
+            return {BUTTONS[i].button, ++s.repeats};
         }
     }
-    
-    // If no event was generated, return NONE
-    return InputEvent::INPUT_EVENT_NONE;
+    return {Button::NONE, 0};
 }

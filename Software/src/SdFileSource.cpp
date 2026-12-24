@@ -1,12 +1,29 @@
 #include "SdFileSource.h"
 
+#include <SD.h>
 #include <esp_timer.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "settings.h"
+
 static const char MOUNT_POINT[] = "/sd";
+
+// The faster the better: large files need a lot of data. The lower speeds are
+// for cards or wiring that do not keep up.
+bool mountSdCard() {
+    for (const uint32_t hz : {SD_FREQUENCIES}) {
+        SD.end();
+        if (SD.begin(SD_CS_PIN, SPI, hz, MOUNT_POINT)) {
+            Serial.printf("SD card ready at %u MHz\n", hz / 1000000);
+            return true;
+        }
+    }
+    Serial.println("SD card not found");
+    return false;
+}
 
 uint64_t SdFileSource::total_bytes_ = 0;
 uint64_t SdFileSource::total_us_ = 0;

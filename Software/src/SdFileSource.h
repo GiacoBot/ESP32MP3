@@ -3,6 +3,9 @@
 
 #include "audio/ByteSource.h"
 
+// Mounts the card, or the one inserted in its place
+bool mountSdCard();
+
 // File on the SD card. Goes straight to the file system: the Arduino File
 // class adds a small buffer that splits every read into tiny pieces.
 class SdFileSource : public ByteSource {
@@ -18,7 +21,7 @@ public:
 
     // Totals since boot, to measure the card speed
     static uint32_t totalKBytes() { return (uint32_t)(total_bytes_ / 1024); }
-    static uint32_t totalMs() { return (uint32_t)(total_us_ / 1000); }
+    static uint64_t totalUs() { return total_us_; }
 
 private:
     int fd_ = -1;

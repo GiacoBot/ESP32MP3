@@ -9,6 +9,8 @@
 #include <atomic>
 #include <vector>
 
+#include "settings.h"
+
 class AudioEngine;
 class MusicPlayer;
 
@@ -26,10 +28,7 @@ struct BluetoothDevice {
 // Everything else happens in loop(), inside update().
 class BluetoothManager {
 public:
-    BluetoothManager();
-
-    void setMusicPlayer(MusicPlayer* player) { music_player = player; }
-    void setAudioEngine(AudioEngine* engine) { audio_engine = engine; }
+    BluetoothManager(AudioEngine& engine, MusicPlayer& player);
     bool initialize(const char* local_name);
 
     // Call from loop()
@@ -101,29 +100,29 @@ private:
 
     static BluetoothManager* instance;
 
-    MusicPlayer* music_player;
-    AudioEngine* audio_engine;
-    QueueHandle_t events;
-    mutable SemaphoreHandle_t devices_lock;
+    AudioEngine& audio_engine;
+    MusicPlayer& music_player;
+    QueueHandle_t events = nullptr;
+    mutable SemaphoreHandle_t devices_lock = nullptr;
     std::vector<BluetoothDevice> devices;
 
-    bool scan_wanted;
-    std::atomic<bool> scanning;   // the radio is really scanning
+    bool scan_wanted = false;
+    std::atomic<bool> scanning{false};  // the radio is really scanning
 
-    Link link;
-    uint32_t link_since_ms;
-    uint32_t scan_cancel_ms;
-    uint8_t retries_left;
-    BluetoothDevice peer;
-    bool connection_event;
+    Link link = Link::IDLE;
+    uint32_t link_since_ms = 0;
+    uint32_t scan_cancel_ms = 0;
+    uint8_t retries_left = 0;
+    BluetoothDevice peer = {};
+    bool connection_event = false;
 
-    Media media;
-    uint32_t media_since_ms;
+    Media media = Media::STOPPED;
+    uint32_t media_since_ms = 0;
 
-    uint8_t volume;
-    bool remote_volume;
-    bool volume_dirty;            // to be sent to the speaker
-    uint32_t volume_sent_ms;
+    uint8_t volume = DEFAULT_VOLUME;
+    bool remote_volume = false;
+    bool volume_dirty = true;  // to be sent to the speaker
+    uint32_t volume_sent_ms = 0;
 };
 
 #endif  // BLUETOOTHMANAGER_H

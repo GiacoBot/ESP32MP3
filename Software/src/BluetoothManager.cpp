@@ -27,11 +27,8 @@ enum { TL_CAPABILITIES, TL_VOLUME_CHANGE, TL_SET_VOLUME };
 
 BluetoothManager* BluetoothManager::instance = nullptr;
 
-BluetoothManager::BluetoothManager()
-    : music_player(nullptr), audio_engine(nullptr), events(nullptr), devices_lock(nullptr),
-      scan_wanted(false), scanning(false), link(Link::IDLE), link_since_ms(0), scan_cancel_ms(0),
-      retries_left(0), peer(), connection_event(false), media(Media::STOPPED), media_since_ms(0),
-      volume(64), remote_volume(false), volume_dirty(false), volume_sent_ms(0) {
+BluetoothManager::BluetoothManager(AudioEngine& engine, MusicPlayer& player)
+    : audio_engine(engine), music_player(player) {
     instance = this;
 }
 
@@ -183,8 +180,8 @@ void BluetoothManager::onA2dp(esp_a2d_cb_event_t event, esp_a2d_cb_param_t* para
 }
 
 int32_t BluetoothManager::onAudioData(uint8_t* data, int32_t len) {
-    if (!data || len <= 0 || !instance->audio_engine) return 0;
-    instance->audio_engine->read((int16_t*)data, len / 4);
+    if (!data || len <= 0) return 0;
+    instance->audio_engine.read((int16_t*)data, len / 4);
     return len;
 }
 
@@ -359,7 +356,7 @@ void BluetoothManager::linkLost(const char* reason) {
     media = Media::STOPPED;
     remote_volume = false;
     peer = BluetoothDevice();
-    if (was_connected && music_player) music_player->onDisconnected();
+    if (was_connected) music_player.onDisconnected();
     startDiscovery();
 }
 
@@ -380,7 +377,7 @@ void BluetoothManager::handleConnection(const Event& e) {
         media = Media::STOPPED;
         volume_dirty = true;
         connection_event = true;
-        if (music_player) music_player->onConnected();
+        music_player.onConnected();
     } else if (e.value == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
         if (link == Link::STOPPING_SCAN) return;  // from the previous link
         if (link == Link::CONNECTING && retries_left > 0) {
@@ -440,17 +437,16 @@ void BluetoothManager::updateVolume() {
         esp_avrc_ct_send_set_absolute_volume_cmd(TL_SET_VOLUME, volume);
     }
     // Either the speaker or this board lowers the volume, never both
-    if (audio_engine) audio_engine->setVolume(remote_volume ? 127 : volume);
+    audio_engine.setVolume(remote_volume ? 127 : volume);
 }
 
 void BluetoothManager::handleButton(uint8_t key) {
-    if (!music_player) return;
     switch (key) {
-        case ESP_AVRC_PT_CMD_PLAY:     music_player->executeCommand(PlayerCommand::PLAY); break;
-        case ESP_AVRC_PT_CMD_PAUSE:    music_player->executeCommand(PlayerCommand::PAUSE); break;
-        case ESP_AVRC_PT_CMD_STOP:     music_player->executeCommand(PlayerCommand::STOP); break;
-        case ESP_AVRC_PT_CMD_FORWARD:  music_player->executeCommand(PlayerCommand::NEXT_TRACK); break;
-        case ESP_AVRC_PT_CMD_BACKWARD: music_player->executeCommand(PlayerCommand::PREV_TRACK); break;
+        case ESP_AVRC_PT_CMD_PLAY:     music_player.executeCommand(PlayerCommand::PLAY); break;
+        case ESP_AVRC_PT_CMD_PAUSE:    music_player.executeCommand(PlayerCommand::PAUSE); break;
+        case ESP_AVRC_PT_CMD_STOP:     music_player.executeCommand(PlayerCommand::STOP); break;
+        case ESP_AVRC_PT_CMD_FORWARD:  music_player.executeCommand(PlayerCommand::NEXT_TRACK); break;
+        case ESP_AVRC_PT_CMD_BACKWARD: music_player.executeCommand(PlayerCommand::PREV_TRACK); break;
         case ESP_AVRC_PT_CMD_VOL_UP:   volumeUp(); break;
         case ESP_AVRC_PT_CMD_VOL_DOWN: volumeDown(); break;
         default: Serial.printf("Unknown remote key 0x%02X\n", key); break;

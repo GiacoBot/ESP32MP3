@@ -1,8 +1,11 @@
 #include "Maintenance.h"
 
+#include <SD.h>
 #include <Update.h>
 #include <esp_ota_ops.h>
 #include <rom/crc.h>
+
+#include <functional>
 
 #include "settings.h"
 
@@ -58,6 +61,14 @@ bool readExact(uint8_t* buf, size_t len, uint32_t timeout_ms) {
     return true;
 }
 
+// The receive buffer can only be resized while the port is closed
+void reopenSerial(uint32_t baud, size_t rx_buffer_size) {
+    Serial.flush();
+    Serial.end();
+    Serial.setRxBufferSize(rx_buffer_size);
+    Serial.begin(baud);
+}
+
 // Discards what is still arriving. Bounded, so that a host that keeps sending
 // cannot hold the board here.
 void drainInput() {
@@ -82,16 +93,9 @@ void printInfo() {
 }
 
 // Each chunk is <data><crc32 little endian>, answered with K (stored) or R
-// (send again). The whole image is checked against its MD5 before the boot
-// slot is switched, so an interrupted transfer never leaves a broken board.
-void receiveUpdate(size_t size, const char* md5) {
+// (send again). store() returns false to give up.
+bool receiveChunks(size_t size, const std::function<bool(uint8_t*, size_t)>& store) {
     static uint8_t chunk[CHUNK_SIZE + 4];
-
-    if (!Update.begin(size, U_FLASH) || !Update.setMD5(md5)) {
-        Serial.printf("ERR begin: %s\n", Update.errorString());
-        Update.abort();
-        return;
-    }
     Serial.printf("OK SEND %u\n", (unsigned)CHUNK_SIZE);
 
     size_t received = 0;
@@ -106,24 +110,38 @@ void receiveUpdate(size_t size, const char* md5) {
         }
         if (!ok) {
             if (++retries > MAX_CHUNK_RETRIES) {
-                Update.abort();
                 Serial.println("\nERR transfer");
-                return;
+                return false;
             }
             drainInput();
             Serial.write('R');
             continue;
         }
         retries = 0;
-        if (Update.write(chunk, len) != len) {
-            Serial.printf("\nERR write: %s\n", Update.errorString());
-            Update.abort();
-            return;
-        }
+        if (!store(chunk, len)) return false;
         received += len;
         Serial.write('K');
     }
+    return true;
+}
 
+// The whole image is checked against its MD5 before the boot slot is
+// switched, so an interrupted transfer never leaves a broken board.
+void receiveUpdate(size_t size, const char* md5) {
+    if (!Update.begin(size, U_FLASH) || !Update.setMD5(md5)) {
+        Serial.printf("ERR begin: %s\n", Update.errorString());
+        Update.abort();
+        return;
+    }
+    const bool ok = receiveChunks(size, [](uint8_t* data, size_t len) {
+        if (Update.write(data, len) == len) return true;
+        Serial.printf("\nERR write: %s\n", Update.errorString());
+        return false;
+    });
+    if (!ok) {
+        Update.abort();
+        return;
+    }
     if (!Update.end()) {
         Serial.printf("\nERR verify: %s\n", Update.errorString());
         return;
@@ -158,11 +176,7 @@ bool requestedAtBoot(uint32_t window_ms) {
 }
 
 void run() {
-    // The receive buffer can only be resized while the port is closed
-    Serial.flush();
-    Serial.end();
-    Serial.setRxBufferSize(RX_BUFFER_SIZE);
-    Serial.begin(SERIAL_BAUD_RATE);
+    reopenSerial(SERIAL_BAUD_RATE, RX_BUFFER_SIZE);
     // Do not wait for silence here: the host repeats the magic line until it
     // sees this answer.
     Serial.println("\nMAINT READY 1");
@@ -190,6 +204,22 @@ void run() {
     Serial.flush();
     ESP.restart();
     for (;;) {}  // not reached
+}
+
+bool receiveFile(const char* path, size_t size, uint32_t baud) {
+    File file = SD.open(path, FILE_WRITE, true);
+    if (!file) return false;
+    Serial.println("OK BAUD");
+    reopenSerial(baud, RX_BUFFER_SIZE);
+    delay(100);  // the host changes speed too
+    const bool ok = receiveChunks(size, [&file](uint8_t* data, size_t len) { return file.write(data, len) == len; });
+    file.close();
+    Serial.flush();
+    delay(100);
+    reopenSerial(SERIAL_BAUD_RATE, 256);
+    delay(100);
+    Serial.println();  // closes the noise of the speed change
+    return ok;
 }
 
 bool isPendingVerify() {

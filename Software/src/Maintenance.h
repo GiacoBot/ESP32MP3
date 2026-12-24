@@ -22,6 +22,10 @@ bool requestedAtBoot(uint32_t window_ms = 250);
 // minute without commands.
 [[noreturn]] void run();
 
+// Receives a file on the serial port and writes it to the SD card, to try the
+// player with known audio (see "test" in SerialConsole).
+bool receiveFile(const char* path, size_t size, uint32_t baud);
+
 // Call from loop(): confirms a freshly installed firmware once it has been
 // running for a while.
 void confirmWhenHealthy();

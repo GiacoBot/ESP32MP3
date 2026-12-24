@@ -3,10 +3,8 @@
 
 #include <Arduino.h>
 
-#include "audio/TrackInfo.h"
-
 class AudioEngine;
-class PlaylistManager;
+class TrackLibrary;
 
 enum class PlayerState { STOPPED, PLAYING, PAUSED };
 
@@ -16,7 +14,8 @@ enum class PlayerCommand { PLAY, PAUSE, STOP, NEXT_TRACK, PREV_TRACK, PLAY_TRACK
 // All the methods are for loop().
 class MusicPlayer {
 public:
-    void initialize(AudioEngine* audio_engine, PlaylistManager* playlist_manager);
+    MusicPlayer(AudioEngine& audio_engine, TrackLibrary& track_library)
+        : engine(audio_engine), library(track_library) {}
 
     // Call from loop()
     void update();
@@ -26,9 +25,7 @@ public:
 
     PlayerState getState() const { return state; }
     int getCurrentTrackIndex() const { return current_track; }
-    const TrackInfo& getCurrentInfo() const { return info; }
     uint32_t getPositionMs() const;
-    uint32_t getDurationMs() const;
 
     // From BluetoothManager. The music waits for a speaker, and continues
     // from the same point when it comes back.
@@ -38,19 +35,18 @@ public:
 private:
     void setState(PlayerState new_state);
     bool playTrack(int index, int direction);
-    void showTrack(int index);
     void trackFailed(int index);
+    void enqueue(int index);
     int neighbour(int index, int direction) const;
 
-    AudioEngine* engine = nullptr;
-    PlaylistManager* playlist = nullptr;
+    AudioEngine& engine;
+    TrackLibrary& library;
     PlayerState state = PlayerState::STOPPED;
     bool connected = false;
     int current_track = -1;
     int queued_track = -1;    // plays after the current one, -1 = none yet
     int skip_direction = 1;   // where to go if the track does not play
     int failures = 0;         // tracks not playable in a row
-    TrackInfo info = {};
 };
 
 #endif  // MUSICPLAYER_H

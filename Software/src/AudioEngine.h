@@ -30,13 +30,15 @@ public:
     struct Event {
         EventType type;
         int id;
+        uint32_t measured_ms;  // only for NEED_NEXT: real length, 0 if interrupted
     };
 
     struct Stats {
         uint32_t buffered_ms;
         uint32_t underruns;     // times the listener heard a gap
         uint32_t min_buffer_ms; // lowest level while playing, since the last play()
-        uint32_t cpu_percent;   // time spent per second of music, SD included
+        uint32_t cpu_percent;   // core time needed by the current track...
+        uint32_t card_percent;  // ...and time spent waiting for the SD card
         uint32_t sample_rate;   // of the current file
         uint32_t stack_free;
     };
@@ -56,7 +58,6 @@ public:
     Event poll();
 
     uint32_t positionMs() const;
-    uint32_t durationMs() const { return current_.duration_ms; }
     Stats stats() const;
 
     // Bluetooth task. Always fills the buffer, with silence if needed.
@@ -77,7 +78,6 @@ private:
     // Where a track begins in the stream of output frames
     struct Marker {
         uint32_t frame;
-        uint32_t duration_ms;
         int id;
         uint32_t session;
     };
@@ -91,7 +91,7 @@ private:
     bool decodeBlock();
     bool pushBlock();
     void flush();
-    void notify(EventType type, int id);
+    void notify(EventType type, int id, uint32_t measured_ms = 0);
     uint32_t buffered() const { return written_ - consumed_; }
 
     TaskHandle_t task_ = nullptr;
@@ -135,6 +135,7 @@ private:
     std::atomic<uint32_t> underruns_{0};
     std::atomic<uint32_t> min_buffer_{0};
     std::atomic<uint32_t> busy_us_{0};
+    std::atomic<uint32_t> card_us_{0};
     std::atomic<uint32_t> busy_frames_{0};
     std::atomic<uint32_t> file_rate_{0};
 };
