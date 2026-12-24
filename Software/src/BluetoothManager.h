@@ -16,7 +16,9 @@ class MusicPlayer;
 
 // A speaker or headphones found by the discovery
 struct BluetoothDevice {
-    String name;
+    char name[64];  // the address, until the real name is known
+    bool named;
+    uint8_t name_requests;
     esp_bd_addr_t address;
     int rssi;
 };
@@ -47,7 +49,7 @@ public:
     bool isConnected() const { return link == Link::CONNECTED; }
     bool isConnecting() const { return link == Link::STOPPING_SCAN || link == Link::CONNECTING; }
     bool isStreaming() const { return media == Media::STREAMING; }
-    const String& getPeerName() const { return peer.name; }
+    const char* getPeerName() const { return peer.name; }
     // True once after every new connection
     bool consumeConnectionEvent();
 
@@ -66,6 +68,7 @@ private:
     struct Event {
         enum Type : uint8_t {
             SCAN_STOPPED,
+            NAME_RECEIVED,  // or not: the device did not answer
             CONNECTION,     // value = esp_a2d_connection_state_t
             AUDIO_STATE,    // value = esp_a2d_audio_state_t
             MEDIA_ACK,      // value = esp_a2d_media_ctrl_t, ok
@@ -89,6 +92,8 @@ private:
                      const uint8_t* address = nullptr);
 
     void addDevice(const esp_bt_gap_cb_param_t* param);
+    void setDeviceName(const uint8_t* address, const char* name);
+    void continueDiscovery();
     void handle(const Event& event);
     void handleConnection(const Event& event);
     void handleButton(uint8_t key);
@@ -108,6 +113,8 @@ private:
 
     bool scan_wanted = false;
     std::atomic<bool> scanning{false};  // the radio is really scanning
+    bool asking_name = false;
+    uint32_t asking_since_ms = 0;
 
     Link link = Link::IDLE;
     uint32_t link_since_ms = 0;

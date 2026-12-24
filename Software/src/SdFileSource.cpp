@@ -1,6 +1,7 @@
 #include "SdFileSource.h"
 
 #include <SD.h>
+#include <diskio_impl.h>
 #include <esp_timer.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -15,12 +16,48 @@ static uint32_t card_mhz = 0;
 
 uint32_t sdCardMHz() { return card_mhz; }
 
+// The SD library gives up at the first unexpected answer of the card. While
+// music plays this happens about once every 4 MB written, at any clock speed.
+// Reading or writing the same sectors again is harmless.
+DRESULT ff_sd_read(uint8_t pdrv, uint8_t* buffer, DWORD sector, UINT count);
+DRESULT ff_sd_write(uint8_t pdrv, const uint8_t* buffer, DWORD sector, UINT count);
+DSTATUS ff_sd_initialize(uint8_t pdrv);
+DSTATUS ff_sd_status(uint8_t pdrv);
+DRESULT ff_sd_ioctl(uint8_t pdrv, uint8_t cmd, void* buffer);
+
+static const int CARD_ATTEMPTS = 4;
+static volatile uint32_t card_retries = 0;
+
+uint32_t sdCardRetries() { return card_retries; }
+
+static DRESULT readCard(uint8_t pdrv, uint8_t* buffer, DWORD sector, UINT count) {
+    DRESULT result = ff_sd_read(pdrv, buffer, sector, count);
+    for (int i = 1; result == RES_ERROR && i < CARD_ATTEMPTS; i++) {
+        card_retries++;
+        result = ff_sd_read(pdrv, buffer, sector, count);
+    }
+    return result;
+}
+
+static DRESULT writeCard(uint8_t pdrv, const uint8_t* buffer, DWORD sector, UINT count) {
+    DRESULT result = ff_sd_write(pdrv, buffer, sector, count);
+    for (int i = 1; result == RES_ERROR && i < CARD_ATTEMPTS; i++) {
+        card_retries++;
+        result = ff_sd_write(pdrv, buffer, sector, count);
+    }
+    return result;
+}
+
 // The faster the better: large files need a lot of data. The lower speeds are
 // for cards or wiring that do not keep up.
 bool mountSdCard() {
     for (const uint32_t hz : {SD_FREQUENCIES}) {
         SD.end();
+        BYTE drive;  // the one SD.begin() is going to take
+        if (ff_diskio_get_drive(&drive) != ESP_OK) break;
         if (SD.begin(SD_CS_PIN, SPI, hz, MOUNT_POINT)) {
+            static const ff_diskio_impl_t driver = {ff_sd_initialize, ff_sd_status, readCard, writeCard, ff_sd_ioctl};
+            ff_diskio_register(drive, &driver);
             card_mhz = hz / 1000000;
             Serial.printf("SD card ready at %u MHz\n", card_mhz);
             return true;

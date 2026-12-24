@@ -50,15 +50,15 @@ void printStatus() {
                   (unsigned)uxTaskGetStackHighWaterMark(nullptr), audio.stack_free,
                   stackFree("BTC_TASK"));
     Serial.printf("bt=%s device=\"%s\" streaming=%d volume=%u%s\n", bt,
-                  bluetooth_manager.getPeerName().c_str(), bluetooth_manager.isStreaming(),
+                  bluetooth_manager.getPeerName(), bluetooth_manager.isStreaming(),
                   bluetooth_manager.getVolume(), bluetooth_manager.hasRemoteVolume() ? " (speaker)" : "");
     Serial.printf("player=%s track=%d/%d pos=%.1f/%.1f title=\"%s\" artist=\"%s\"\n", player,
                   track, library.count(),
                   music_player.getPositionMs() / 1000.0, library.durationMs(track) / 1000.0, library.title(track),
                   library.artist(track));
     const uint32_t sd_ms = SdFileSource::totalUs() / 1000;
-    Serial.printf("card used=%u of %u MB, %u MHz\n", (unsigned)(SD.usedBytes() >> 20), (unsigned)(SD.totalBytes() >> 20),
-                  sdCardMHz());
+    Serial.printf("card used=%u of %u MB, %u MHz, retries=%u\n", (unsigned)(SD.usedBytes() >> 20), (unsigned)(SD.totalBytes() >> 20),
+                  sdCardMHz(), sdCardRetries());
     Serial.printf("audio rate=%u cpu=%u%% card=%u%% buffer=%ums lowest=%ums underruns=%u | sd %u KB at %u KB/s\n",
                   audio.sample_rate, audio.cpu_percent, audio.card_percent, audio.buffered_ms, audio.min_buffer_ms,
                   audio.underruns, SdFileSource::totalKBytes(),
@@ -150,13 +150,13 @@ void execute(char* line) {
         for (const auto& device : bluetooth_manager.getDiscoveredDevices()) {
             const uint8_t* a = device.address;
             Serial.printf("%d %02x:%02x:%02x:%02x:%02x:%02x %d dBm %s\n", i++, a[0], a[1], a[2], a[3], a[4],
-                          a[5], device.rssi, device.name.c_str());
+                          a[5], device.rssi, device.name);
         }
     } else if (!strcmp(line, "connect")) {
         const auto devices = bluetooth_manager.getDiscoveredDevices();
-        BluetoothDevice device;
+        BluetoothDevice device = {};
         if (parseAddress(arg, device.address)) {
-            device.name = arg;
+            strlcpy(device.name, arg, sizeof(device.name));
             ok = bluetooth_manager.connect(device);
         } else {
             ok = number >= 0 && number < (int)devices.size() && bluetooth_manager.connect(devices[number]);

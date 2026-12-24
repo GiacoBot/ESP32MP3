@@ -14,6 +14,7 @@ static const uint8_t SCAN_LENGTH = 10;  // units of 1.28 s, then it starts again
 // Scanning and connecting use the same radio: wait for the scan to stop
 static const uint32_t SCAN_STOP_TIMEOUT_MS = 3000;
 static const uint32_t SCAN_CANCEL_RETRY_MS = 500;
+static const uint32_t NAME_TIMEOUT_MS = 8000;
 static const uint32_t CONNECT_TIMEOUT_MS = 20000;
 static const uint8_t CONNECT_RETRIES = 2;
 // Let the speaker finish its own setup before starting the audio
@@ -108,6 +109,12 @@ void BluetoothManager::onGap(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t*
             instance->scanning = param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STARTED;
             if (!instance->scanning) post(Event::SCAN_STOPPED);
             break;
+        case ESP_BT_GAP_READ_REMOTE_NAME_EVT:
+            if (param->read_rmt_name.stat == ESP_BT_STATUS_SUCCESS) {
+                instance->setDeviceName(param->read_rmt_name.bda, (const char*)param->read_rmt_name.rmt_name);
+            }
+            post(Event::NAME_RECEIVED);
+            break;
         case ESP_BT_GAP_CFM_REQ_EVT:
             esp_bt_gap_ssp_confirm_reply(param->cfm_req.bda, true);
             break;
@@ -121,16 +128,26 @@ void BluetoothManager::onGap(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t*
     }
 }
 
+static void copyName(char* dst, size_t size, const char* src, size_t len) {
+    if (len >= size) {
+        len = size - 1;
+        while (len > 0 && (src[len] & 0xC0) == 0x80) len--;  // not in the middle of a UTF-8 character
+    }
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
 void BluetoothManager::addDevice(const esp_bt_gap_cb_param_t* param) {
-    char name[ESP_BT_GAP_MAX_BDNAME_LEN + 1] = "";
+    BluetoothDevice found = {};
+    memcpy(found.address, param->disc_res.bda, ESP_BD_ADDR_LEN);
+    found.rssi = -127;
     uint32_t cod = 0;
-    int rssi = -127;
     for (int i = 0; i < param->disc_res.num_prop; i++) {
         const esp_bt_gap_dev_prop_t& p = param->disc_res.prop[i];
         if (p.type == ESP_BT_GAP_DEV_PROP_COD) {
             cod = *(uint32_t*)p.val;
         } else if (p.type == ESP_BT_GAP_DEV_PROP_RSSI) {
-            rssi = *(int8_t*)p.val;
+            found.rssi = *(int8_t*)p.val;
         } else if (p.type == ESP_BT_GAP_DEV_PROP_BDNAME || p.type == ESP_BT_GAP_DEV_PROP_EIR) {
             const char* text = (const char*)p.val;
             uint8_t len = p.len;
@@ -139,10 +156,9 @@ void BluetoothManager::addDevice(const esp_bt_gap_cb_param_t* param) {
                 text = (const char*)esp_bt_gap_resolve_eir_data(eir, ESP_BT_EIR_TYPE_CMPL_LOCAL_NAME, &len);
                 if (!text) text = (const char*)esp_bt_gap_resolve_eir_data(eir, ESP_BT_EIR_TYPE_SHORT_LOCAL_NAME, &len);
             }
-            if (text && len > 0 && !name[0]) {
-                if (len > ESP_BT_GAP_MAX_BDNAME_LEN) len = ESP_BT_GAP_MAX_BDNAME_LEN;
-                memcpy(name, text, len);
-                name[len] = '\0';
+            if (text && len > 0 && !found.named) {
+                copyName(found.name, sizeof(found.name), text, len);
+                found.named = true;
             }
         }
     }
@@ -150,22 +166,24 @@ void BluetoothManager::addDevice(const esp_bt_gap_cb_param_t* param) {
     const bool plays_audio = esp_bt_gap_is_valid_cod(cod) &&
                              (esp_bt_gap_get_cod_major_dev(cod) == ESP_BT_COD_MAJOR_DEV_AV ||
                               (esp_bt_gap_get_cod_srvc(cod) & (ESP_BT_COD_SRVC_RENDERING | ESP_BT_COD_SRVC_AUDIO)));
-    if (!plays_audio || !name[0]) return;
 
     if (xSemaphoreTake(devices_lock, pdMS_TO_TICKS(20)) != pdTRUE) return;  // seen again soon
-    bool known = false;
+    BluetoothDevice* known = nullptr;
     for (auto& d : devices) {
-        if (memcmp(d.address, param->disc_res.bda, ESP_BD_ADDR_LEN) == 0) {
-            d.rssi = rssi;
-            known = true;
-        }
+        if (memcmp(d.address, found.address, ESP_BD_ADDR_LEN) == 0) known = &d;
     }
-    if (!known) {
-        BluetoothDevice d;
-        d.name = name;
-        d.rssi = rssi;
-        memcpy(d.address, param->disc_res.bda, ESP_BD_ADDR_LEN);
-        devices.push_back(d);
+    if (known) {
+        known->rssi = found.rssi;
+        if (found.named) {
+            memcpy(known->name, found.name, sizeof(found.name));
+            known->named = true;
+        }
+    } else if (plays_audio) {
+        const uint8_t* a = found.address;
+        if (!found.named) {
+            snprintf(found.name, sizeof(found.name), "%02X:%02X:%02X:%02X:%02X:%02X", a[0], a[1], a[2], a[3], a[4], a[5]);
+        }
+        devices.push_back(found);
     }
     xSemaphoreGive(devices_lock);
 }
@@ -244,10 +262,12 @@ void BluetoothManager::update() {
 
 void BluetoothManager::handle(const Event& e) {
     switch (e.type) {
+        case Event::NAME_RECEIVED:
+            asking_name = false;
+            continueDiscovery();
+            break;
         case Event::SCAN_STOPPED:
-            if (scan_wanted && link == Link::IDLE) {
-                esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, SCAN_LENGTH, 0);
-            }
+            continueDiscovery();
             break;
         case Event::CONNECTION:
             handleConnection(e);
@@ -297,7 +317,40 @@ void BluetoothManager::startDiscovery() {
     xSemaphoreGive(devices_lock);
     scan_wanted = true;
     Serial.println("Bluetooth scan started");
-    if (!scanning) esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, SCAN_LENGTH, 0);
+    continueDiscovery();
+}
+
+// Between two scans, asks the name to the devices that did not announce it
+void BluetoothManager::continueDiscovery() {
+    if (!scan_wanted || link != Link::IDLE || scanning || asking_name) return;
+    esp_bd_addr_t address;
+    xSemaphoreTake(devices_lock, portMAX_DELAY);
+    for (auto& d : devices) {
+        if (!d.named && d.name_requests < 2) {
+            d.name_requests++;
+            memcpy(address, d.address, ESP_BD_ADDR_LEN);
+            asking_name = true;
+            break;
+        }
+    }
+    xSemaphoreGive(devices_lock);
+    if (asking_name) {
+        asking_since_ms = millis();
+        if (esp_bt_gap_read_remote_name(address) == ESP_OK) return;
+        asking_name = false;
+    }
+    esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, SCAN_LENGTH, 0);
+}
+
+void BluetoothManager::setDeviceName(const uint8_t* address, const char* name) {
+    if (!name[0] || xSemaphoreTake(devices_lock, pdMS_TO_TICKS(20)) != pdTRUE) return;
+    for (auto& d : devices) {
+        if (memcmp(d.address, address, ESP_BD_ADDR_LEN) == 0) {
+            copyName(d.name, sizeof(d.name), name, strlen(name));
+            d.named = true;
+        }
+    }
+    xSemaphoreGive(devices_lock);
 }
 
 void BluetoothManager::stopDiscovery() {
@@ -337,7 +390,7 @@ bool BluetoothManager::connect(const BluetoothDevice& device) {
 
 void BluetoothManager::disconnect() {
     if (link == Link::IDLE) return;
-    Serial.printf("Disconnecting from %s\n", peer.name.c_str());
+    Serial.printf("Disconnecting from %s\n", peer.name);
     const bool was_connected = link == Link::CONNECTED;
     if (link != Link::STOPPING_SCAN) esp_a2d_source_disconnect(peer.address);
     // When connected, wait for the confirmation of the stack
@@ -351,19 +404,19 @@ bool BluetoothManager::consumeConnectionEvent() {
 }
 
 void BluetoothManager::openLink() {
-    Serial.printf("Connecting to %s\n", peer.name.c_str());
+    Serial.printf("Connecting to %s\n", peer.name);
     link = Link::CONNECTING;
     link_since_ms = millis();
     if (esp_a2d_source_connect(peer.address) != ESP_OK) linkLost("request refused");
 }
 
 void BluetoothManager::linkLost(const char* reason) {
-    Serial.printf("Not connected to %s: %s\n", peer.name.c_str(), reason);
+    Serial.printf("Not connected to %s: %s\n", peer.name, reason);
     const bool was_connected = link == Link::CONNECTED;
     link = Link::IDLE;
     media = Media::STOPPED;
     remote_volume = false;
-    peer = BluetoothDevice();
+    peer = {};
     if (was_connected) music_player.onDisconnected();
     startDiscovery();
 }
@@ -379,7 +432,7 @@ void BluetoothManager::handleConnection(const Event& e) {
         return;
     }
     if (e.value == ESP_A2D_CONNECTION_STATE_CONNECTED) {
-        Serial.printf("Connected to %s\n", peer.name.c_str());
+        Serial.printf("Connected to %s\n", peer.name);
         link = Link::CONNECTED;
         link_since_ms = media_since_ms = millis();
         media = Media::STOPPED;
@@ -401,8 +454,12 @@ void BluetoothManager::handleConnection(const Event& e) {
 
 void BluetoothManager::updateLink() {
     const uint32_t now = millis();
+    if (asking_name && now - asking_since_ms > NAME_TIMEOUT_MS) {
+        asking_name = false;
+        continueDiscovery();
+    }
     if (link == Link::STOPPING_SCAN) {
-        if (!scanning || now - link_since_ms > SCAN_STOP_TIMEOUT_MS) {
+        if ((!scanning && !asking_name) || now - link_since_ms > SCAN_STOP_TIMEOUT_MS) {
             openLink();
         } else if (now - scan_cancel_ms > SCAN_CANCEL_RETRY_MS) {
             stopDiscovery();

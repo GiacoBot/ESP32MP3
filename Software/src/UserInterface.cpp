@@ -88,13 +88,13 @@ void UserInterface::draw() {
     switch (screen) {
         case Screen::BLUETOOTH:
             if (bluetooth.isConnecting()) {
-                display.drawPrompt("Bluetooth", "Connecting to:", bluetooth.getPeerName().c_str(), "Cancel");
+                display.drawPrompt("Bluetooth", "Connecting to:", bluetooth.getPeerName(), "Cancel");
             } else if (bluetooth.isConnected()) {
-                display.drawPrompt("Bluetooth", "Connected to:", bluetooth.getPeerName().c_str(), "Disconnect");
+                display.drawPrompt("Bluetooth", "Connected to:", bluetooth.getPeerName(), "Disconnect");
             } else {
                 const auto devices = bluetooth.getDiscoveredDevices();
                 display.drawList("Bluetooth", device_list, devices.size(),
-                                 [&devices](int i) { return devices[i].name.c_str(); },
+                                 [&devices](int i) { return (const char*)devices[i].name; },
                                  "Looking for speakers...");
             }
             break;
