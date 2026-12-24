@@ -76,7 +76,7 @@ The firmware is developed using the Arduino framework within PlatformIO, which s
     | --- | --- |
     | MP3 | 16 to 48 kHz, any bitrate, constant or variable |
     | FLAC | up to 24 bit and 96 kHz |
-    | AAC (`.m4a`, `.aac`) | up to 48 kHz. Files bought with DRM and ALAC are not supported |
+    | AAC (`.m4a`, `.aac`) | up to 48 kHz. HE-AAC is not tested; ALAC and files with DRM are not supported |
     | WAV | up to 32 bit and 96 kHz |
 
 *   A USB-C cable to upload the firmware.
