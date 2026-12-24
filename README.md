@@ -24,15 +24,16 @@ The result is a functional and integrated device, demonstrating expertise in bot
 
 #### **Software**
 
-*   **Bluetooth Audio Streaming (A2DP Source)**: Connects to Bluetooth headphones and speakers for high-quality wireless playback.
+*   **Bluetooth Audio Streaming (A2DP Source)**: Connects to Bluetooth headphones and speakers for high-quality wireless playback. Their buttons and volume work too.
+*   **Many Audio Formats**: MP3, FLAC, AAC (`.m4a`, `.aac`) and WAV, mono or stereo, at any common sample rate. Tracks follow each other without a gap.
 *   **Multi-screen User Interface**:
     *   **Bluetooth Device Selection**: Scans for nearby audio devices and manages the connection.
     *   **Track Selection**: Allows browsing the complete playlist of songs on the SD Card.
-    *   **Now Playing**: Displays track information (if available), song title, artist, and a progress bar.
+    *   **Now Playing**: Displays song title, artist, album, and a progress bar with the real length of the track.
     *   **Volume Control**: Adjusts the playback volume directly from the interface.
-*   **Advanced Playlist Management**: Automatically scans the SD card on startup to find all `.mp3` files.
-*   **Intuitive User Input**: Supports short press, long press, and auto-repeat of buttons for smooth and fast navigation.
-*   **Modular Firmware Architecture**: The code is organized into specialized "Managers" (Display, Input, Bluetooth, Player), making the system scalable, maintainable, and easy to debug.
+*   **Track Library**: Keeps the tags and the length of every song in an index on the SD card. On startup only new or modified files are read.
+*   **Intuitive User Input**: Buttons react immediately, and long lists scroll faster while a button is held.
+*   **Modular Firmware Architecture**: Each class has one job (audio engine, Bluetooth, library, player, interface, display, buttons), making the system scalable, maintainable, and easy to debug.
 
 ## **⚙️ Hardware Details**
 
@@ -55,10 +56,11 @@ The firmware is developed using the Arduino framework within PlatformIO, which s
 *   **Framework**: Arduino / PlatformIO
 *   **Key Libraries**:
     *   **[`U8g2`](https://github.com/olikraus/U8g2)**: Excellent library for managing monochrome displays.
-    *   **[`arduino-audio-tools`](https://github.com/pschatzmann/arduino-audio-tools)**: For the audio decoding and processing pipeline.
-    *   **[`ESP32-A2DP`](https://github.com/pschatzmann/ESP32-A2DP)**: For implementing the Bluetooth A2DP Source stack.
-    *   **[`arduino-libhelix`](https://github.com/pschatzmann/arduino-libhelix)**: Provides the MP3 decoder based on Helix.
-*   **Architecture**: The heart of the software is a state machine that manages navigation between different screens (`AppScreen`). The logic is divided into independent manager classes that communicate via an event system (`InputEvent`) and shared states, ensuring high cohesion and low coupling between modules.
+    *   **[`arduino-libhelix`](https://github.com/pschatzmann/arduino-libhelix)**: Provides the MP3 and AAC decoders based on Helix.
+*   **Architecture**:
+    *   `AudioEngine` runs in its own task: it reads the SD card, decodes, converts everything to 44.1 kHz stereo and keeps about 3 seconds of music ready in memory. The decoders are in `src/audio` and do not depend on Arduino.
+    *   `BluetoothManager` works directly on the Espressif Bluetooth stack, which takes the samples from that buffer. A slow card or a heavy file never delay the connection.
+    *   `MusicPlayer` decides what to play, `TrackLibrary` knows all the songs, `UserInterface` handles the screens and the buttons, `DisplayManager` draws.
 
 ## **🚀 Getting Started**
 
@@ -68,11 +70,15 @@ The firmware is developed using the Arduino framework within PlatformIO, which s
 #### **1. Hardware Prerequisites**
 
 *   The assembled Dev Board.
-*   A MicroSD card formatted as FAT32 and loaded with `.mp3` files. Is required for the files to have a sample rate of 44100 Hz, use the following `ffmpeg` command to convert files if needed:
+*   A MicroSD card formatted as FAT32 with your music, in any folder structure:
 
-    ```bash
-    ffmpeg -i input.mp3 -ar 44100 output.mp3
-    ```
+    | Format | Limits |
+    | --- | --- |
+    | MP3 | 16 to 48 kHz, any bitrate, constant or variable |
+    | FLAC | up to 24 bit and 96 kHz |
+    | AAC (`.m4a`, `.aac`) | up to 48 kHz. Files bought with DRM and ALAC are not supported |
+    | WAV | up to 32 bit and 96 kHz |
+
 *   A USB-C cable to upload the firmware.
 
 #### **2. Software Setup**
@@ -85,7 +91,7 @@ The project is designed to be compiled with PlatformIO in Visual Studio Code.
     git clone https://github.com/GiacoBot/ESP32MP3.git
     cd ESP32MP3
     ```
-3.  **Initialize Submodules**: The audio libraries are included as Git submodules.
+3.  **Initialize Submodules**: The audio decoders are included as a Git submodule.
     ```bash
     git submodule update --init --recursive
     ```
