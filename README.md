@@ -83,6 +83,23 @@ The firmware is developed using the Arduino framework within PlatformIO, which s
 
 *   A USB-C cable to upload the firmware.
 
+> [!IMPORTANT]
+> The firmware is tested on the **Rev 1.0** board. On **Rev 1.1** the LEFT, DOWN and ENTER buttons are connected to other pins, so it has its own version, which nobody has tried on a real board yet. The revision is printed on the board.
+
+#### **Installing Without Compiling**
+
+Each release has a ready-made file for each board, which can be installed from the browser:
+
+1.  Download the `.bin` file for your board from the [releases](https://github.com/GiacoBot/ESP32MP3/releases).
+2.  Connect the board to the computer and open [ESP Tool](https://espressif.github.io/esptool-js/), by Espressif, with Chrome or Edge.
+3.  On Rev 1.0, hold **ENTER** on the board. Click **Connect**, choose the serial port, and release ENTER only when the page shows the type of the chip. Without ENTER the page may seem to work, but nothing is written.
+4.  Set the flash address to `0x0`, choose the file and click **Program**.
+5.  When it has finished, disconnect the board and connect it again.
+
+The music and the playlists on the card are not touched. The player only forgets the last song and the speakers it knows, which must be paired again. If no serial port appears on Windows, install the driver of the CH340 USB chip.
+
+The rest of this chapter is only needed to compile the firmware.
+
 #### **2. Software Setup**
 
 The project is designed to be compiled with PlatformIO in Visual Studio Code.
@@ -104,9 +121,9 @@ The project is designed to be compiled with PlatformIO in Visual Studio Code.
 > [!IMPORTANT]  
 > The PlatformIO project is located within the `Software` folder. When you open this project in VS Code, make sure you open the `Software` directory, not the root of the repository, to ensure PlatformIO can find all the necessary files.
 
-1.  **Change Board settings**: Modify the `src/settings.h` file to match your hardware configuration if necessary (e.g., pin assignments). The brightness of the display and the time before it dims are there too.
+1.  **Change Board settings**: Choose the environment of your board: `esp32dev` for Rev 1.0, `rev1_1` for Rev 1.1. For other hardware modify the `src/settings.h` file (e.g., pin assignments). The brightness of the display and the time before it dims are there too.
 2.  **Compile and Upload**: Use the PlatformIO commands (down arrow on the status bar) to build and upload the firmware to the board.
-    *   **First installation** (or recovery of a board that no longer starts): upload the `recovery` environment with `pio run -e recovery -t upload` and, when asked, hold **ENTER** until it is detected.
+    *   **First installation** (or recovery of a board that no longer starts): upload the `recovery` environment (`rev1_1_recovery` for Rev 1.1) with `pio run -e recovery -t upload` and, when asked, hold **ENTER** until it is detected.
     *   **From then on** the normal upload goes through the running firmware, with no button to press. If a new firmware does not run properly for 15 seconds, the next restart brings back the previous one.
     *   `Software/tools/device.py` can also send commands to the player over USB (`cmd help`) and read its log.
 
