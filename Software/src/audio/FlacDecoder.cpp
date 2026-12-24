@@ -29,10 +29,14 @@ void FlacDecoder::finishBits() {
 }
 
 bool FlacDecoder::moreData() {
-    in_->consume(p_ - in_->data());
-    const bool ok = in_->ensure(1);
-    p_ = in_->data();
-    p_end_ = p_ + in_->available();
+    // The cache can hold up to 4 bytes that belong to the next frame: keep
+    // them in the buffer, finishBits() goes back to them
+    const size_t read = p_ - in_->data();
+    const size_t keep = read < 4 ? read : 4;
+    in_->consume(read - keep);
+    const bool ok = in_->ensure(keep + 1);
+    p_ = in_->data() + keep;
+    p_end_ = in_->data() + in_->available();
     return ok;
 }
 
